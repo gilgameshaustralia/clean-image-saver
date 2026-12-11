@@ -5,6 +5,7 @@ A lightweight, privacy-first Chrome extension that pierces page overlays and Sha
 If you're worried about exactly what you'll be letting access your chrome permissions when you're grabbing a simple image downloader extension from the web store (very relatable), then fear not. This tool entirely exists out of my own annoyance for such concepts, and thus will not blow up your computer.
 
 <img width="440" height="280" alt="promo_tile_440x280" src="https://github.com/user-attachments/assets/14b7fbcd-1d9d-4c41-9b1d-d99564d51e0d" />
+
 ## What's New in v0.3.0
 - **Cursor-following HUD pill:** Live resolution, format (`JPG`, `PNG`, `WEBP`, etc.), and CDN upgrade badge right next to your cursor.
 - **Modifier actions in Picker Mode:**
