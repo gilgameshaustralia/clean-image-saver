@@ -1,9 +1,7 @@
-// Clean Image Saver v0.2.0 — Manifest V3 Service Worker
+// Clean Image Saver v0.2.1 — Manifest V3 Service Worker
 // Privacy-first: no telemetry, no remote servers, no <all_urls> host permissions.
 
 const CONTEXT_MENU_ID = "clean-image-saver-save";
-
-// Track upgraded downloads so we can automatically fall back to the original URL if an upgraded URL fails
 const pendingFallbacks = new Map();
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -35,7 +33,6 @@ chrome.downloads.onChanged.addListener((delta) => {
     const fallback = pendingFallbacks.get(delta.id);
     pendingFallbacks.delete(delta.id);
 
-    // Don't retry if the user manually canceled the download
     if (delta.error?.current === "USER_CANCELED") return;
 
     chrome.downloads.download({
@@ -109,6 +106,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
   }
+
+  if (message?.type === "DOWNLOAD_BATCH" && Array.isArray(message.items) && message.items.length > 0) {
+    handleBatchDownload({
+      items: message.items,
+      pageUrl: sender?.tab?.url || ""
+    })
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
 });
 
 async function injectPicker(tabId) {
@@ -119,8 +126,7 @@ async function injectPicker(tabId) {
 }
 
 /**
- * Pure-JS CDN URL upgrader (mirrors picker.js for context-menu direct saves).
- * Returns { url, label } where label is null if unchanged.
+ * Pure-JS CDN URL upgrader (X/Twitter, Pinterest, Shopify, WordPress, Wikia).
  */
 function upgradeImageUrl(rawUrl) {
   if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
@@ -131,7 +137,6 @@ function upgradeImageUrl(rawUrl) {
     const u = new URL(rawUrl);
     const host = u.hostname.toLowerCase();
 
-    // 1. X / Twitter (pbs.twimg.com/media/...)
     if (host === "pbs.twimg.com" && u.pathname.startsWith("/media/")) {
       if (u.searchParams.get("name") !== "orig") {
         u.searchParams.set("name", "orig");
@@ -140,7 +145,6 @@ function upgradeImageUrl(rawUrl) {
       return { url: rawUrl, label: null };
     }
 
-    // 2. Pinterest (i.pinimg.com/236x/... -> /originals/...)
     if (host === "i.pinimg.com") {
       const nextPath = u.pathname.replace(/^\/(\d+x\d*|\d+x|originals)\//i, "/originals/");
       if (nextPath !== u.pathname) {
@@ -150,7 +154,6 @@ function upgradeImageUrl(rawUrl) {
       return { url: rawUrl, label: null };
     }
 
-    // 3. Shopify (cdn.shopify.com or /cdn/shop/files/ or /cdn/shop/products/)
     if (
       host === "cdn.shopify.com" ||
       /\/cdn\/shop\/(files|products|articles)\//i.test(u.pathname)
@@ -175,7 +178,6 @@ function upgradeImageUrl(rawUrl) {
       return { url: rawUrl, label: null };
     }
 
-    // 4. WordPress (wp-content/uploads/...-1024x768.jpg or i0.wp.com resize params)
     if (/\/wp-content\/uploads\//i.test(u.pathname) || /^i\d\.wp\.com$/i.test(host)) {
       let changed = false;
       for (const param of ["w", "h", "resize", "fit", "quality"]) {
@@ -195,7 +197,6 @@ function upgradeImageUrl(rawUrl) {
       return { url: rawUrl, label: null };
     }
 
-    // 5. Fandom / Wikia
     if (host === "static.wikia.nocookie.net" && /\/revision\/latest\/scale-to-width-down\//i.test(u.pathname)) {
       u.pathname = u.pathname.replace(/\/revision\/latest\/.*$/i, "/revision/latest");
       return { url: u.toString(), label: "Wikia full-res" };
@@ -205,7 +206,18 @@ function upgradeImageUrl(rawUrl) {
   return { url: rawUrl, label: null };
 }
 
-function buildCleanFilename(imageUrl, pageUrl, forcedExt, width, height) {
+function mimeToExt(mime) {
+  const m = (mime || "").toLowerCase();
+  if (m.includes("png")) return "png";
+  if (m.includes("jpeg") || m.includes("jpg")) return "jpg";
+  if (m.includes("webp")) return "webp";
+  if (m.includes("avif")) return "avif";
+  if (m.includes("gif")) return "gif";
+  if (m.includes("svg")) return "svg";
+  return "";
+}
+
+function buildCleanFilename(imageUrl, pageUrl, forcedExt, width, height, indexSuffix = "") {
   let host = "image";
   try {
     host = new URL(pageUrl || imageUrl)
@@ -241,67 +253,204 @@ function buildCleanFilename(imageUrl, pageUrl, forcedExt, width, height) {
 
   if (!ext) ext = "png";
   const dims = width && height ? `_${width}x${height}` : "";
-  const stamp = Date.now().toString().slice(-5);
+  const stamp = indexSuffix || Date.now().toString().slice(-5);
   return `${host}_${base}${dims}_${stamp}.${ext}`;
 }
 
-async function convertIfNeeded(url, convertFormat) {
-  if (convertFormat === "original") return null;
-
-  const targetMime = convertFormat === "png" ? "image/png" : "image/jpeg";
-  const targetExt = convertFormat === "png" ? "png" : "jpg";
-
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const blob = await response.blob();
-
-  if (blob.type === targetMime) return null;
-
-  const bitmap = await createImageBitmap(blob);
-  const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-  const ctx = canvas.getContext("2d");
-  if (targetMime === "image/jpeg") {
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(0, 0, bitmap.width, bitmap.height);
-  }
-  ctx.drawImage(bitmap, 0, 0);
-  const convertedBlob = await canvas.convertToBlob({
-    type: targetMime,
-    quality: 0.94
-  });
-
-  const buffer = await convertedBlob.arrayBuffer();
-  const bytes = new Uint8Array(buffer);
+function bytesToBase64(bytes) {
   let binary = "";
   const chunkSize = 0x8000;
   for (let i = 0; i < bytes.length; i += chunkSize) {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
   }
-  const dataUrl = `data:${targetMime};base64,${btoa(binary)}`;
-  return { dataUrl, ext: targetExt, width: bitmap.width, height: bitmap.height };
+  return btoa(binary);
+}
+
+/**
+ * Standard CRC-32 table (IEEE 802.3) + zero-dependency PKZIP STORE builder.
+ * Images (PNG/JPG/WebP/AVIF) are already compressed, so STORE mode is fast and lossless.
+ */
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildZipUint8Array(files) {
+  const encoder = new TextEncoder();
+  const now = new Date();
+  const dosTime =
+    ((now.getHours() & 0x1f) << 11) |
+    ((now.getMinutes() & 0x3f) << 5) |
+    ((now.getSeconds() >> 1) & 0x1f);
+  const dosDate =
+    (((Math.max(1980, now.getFullYear()) - 1980) & 0x7f) << 9) |
+    (((now.getMonth() + 1) & 0x0f) << 5) |
+    (now.getDate() & 0x1f);
+
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const file of files) {
+    const nameBytes = encoder.encode(file.name);
+    const data = file.data;
+    const crc = crc32(data);
+    const size = data.length;
+
+    // Local File Header (30 bytes + filename)
+    const localHeader = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(localHeader.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);      // version needed
+    lv.setUint16(6, 0x0800, true);  // UTF-8 filename flag
+    lv.setUint16(8, 0, true);       // method: STORE
+    lv.setUint16(10, dosTime, true);
+    lv.setUint16(12, dosDate, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, size, true);
+    lv.setUint32(22, size, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    localHeader.set(nameBytes, 30);
+
+    localParts.push(localHeader, data);
+
+    // Central Directory Header (46 bytes + filename)
+    const centralHeader = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(centralHeader.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);      // version made by
+    cv.setUint16(6, 20, true);      // version needed
+    cv.setUint16(8, 0x0800, true);  // UTF-8 filename flag
+    cv.setUint16(10, 0, true);      // method: STORE
+    cv.setUint16(12, dosTime, true);
+    cv.setUint16(14, dosDate, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, size, true);
+    cv.setUint32(24, size, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
+    cv.setUint32(42, offset, true);
+    centralHeader.set(nameBytes, 46);
+
+    centralParts.push(centralHeader);
+    offset += localHeader.length + size;
+  }
+
+  let centralSize = 0;
+  for (const part of centralParts) centralSize += part.length;
+
+  // End of Central Directory Record (22 bytes)
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, files.length, true);
+  ev.setUint16(10, files.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+  ev.setUint16(20, 0, true);
+
+  const totalLength = offset + centralSize + eocd.length;
+  const out = new Uint8Array(totalLength);
+  let cursor = 0;
+  for (const part of localParts) {
+    out.set(part, cursor);
+    cursor += part.length;
+  }
+  for (const part of centralParts) {
+    out.set(part, cursor);
+    cursor += part.length;
+  }
+  out.set(eocd, cursor);
+  return out;
+}
+
+async function fetchImageBytes(url, convertFormat) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const blob = await response.blob();
+
+  if (convertFormat !== "original") {
+    const targetMime = convertFormat === "png" ? "image/png" : "image/jpeg";
+    const targetExt = convertFormat === "png" ? "png" : "jpg";
+    if (blob.type !== targetMime) {
+      const bitmap = await createImageBitmap(blob);
+      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+      const ctx = canvas.getContext("2d");
+      if (targetMime === "image/jpeg") {
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, bitmap.width, bitmap.height);
+      }
+      ctx.drawImage(bitmap, 0, 0);
+      const convertedBlob = await canvas.convertToBlob({
+        type: targetMime,
+        quality: 0.94
+      });
+      const bytes = new Uint8Array(await convertedBlob.arrayBuffer());
+      return {
+        bytes,
+        mime: targetMime,
+        ext: targetExt,
+        width: bitmap.width,
+        height: bitmap.height,
+        converted: true
+      };
+    }
+  }
+
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  return {
+    bytes,
+    mime: blob.type || "application/octet-stream",
+    ext: mimeToExt(blob.type),
+    width: null,
+    height: null,
+    converted: false
+  };
 }
 
 async function handleDownloadRequest({ url, originalUrl, upgradedLabel, pageUrl, width, height }) {
   const { convertFormat } = await chrome.storage.local.get({ convertFormat: "original" });
   const isUpgraded = Boolean(upgradedLabel && originalUrl && url !== originalUrl);
 
-  // If local conversion is enabled, try upgraded URL first, then original URL if upgraded fails
   if (convertFormat !== "original" && url.startsWith("http")) {
     const urlsToTry = isUpgraded ? [url, originalUrl] : [url];
     for (let i = 0; i < urlsToTry.length; i++) {
       const candidateUrl = urlsToTry[i];
       try {
-        const converted = await convertIfNeeded(candidateUrl, convertFormat);
-        if (converted) {
+        const fetched = await fetchImageBytes(candidateUrl, convertFormat);
+        if (fetched.converted) {
           const filename = buildCleanFilename(
             candidateUrl,
             pageUrl,
-            converted.ext,
-            converted.width || width,
-            converted.height || height
+            fetched.ext,
+            fetched.width || width,
+            fetched.height || height
           );
+          const dataUrl = `data:${fetched.mime};base64,${bytesToBase64(fetched.bytes)}`;
           const downloadId = await chrome.downloads.download({
-            url: converted.dataUrl,
+            url: dataUrl,
             filename,
             saveAs: false
           });
@@ -314,9 +463,7 @@ async function handleDownloadRequest({ url, originalUrl, upgradedLabel, pageUrl,
           };
         }
         break;
-      } catch (_) {
-        // Try next candidate or fall through to direct chrome.downloads
-      }
+      } catch (_) {}
     }
   }
 
@@ -327,7 +474,6 @@ async function handleDownloadRequest({ url, originalUrl, upgradedLabel, pageUrl,
     saveAs: false
   });
 
-  // Register automatic fallback in case the upgraded CDN URL 404s
   if (isUpgraded) {
     const fallbackFilename = buildCleanFilename(originalUrl, pageUrl, "", width, height);
     pendingFallbacks.set(downloadId, {
@@ -342,5 +488,122 @@ async function handleDownloadRequest({ url, originalUrl, upgradedLabel, pageUrl,
     converted: false,
     upgraded: isUpgraded,
     upgradedLabel
+  };
+}
+
+async function handleBatchDownload({ items, pageUrl }) {
+  if (items.length === 1) {
+    const one = items[0];
+    const singleRes = await handleDownloadRequest({
+      url: one.url,
+      originalUrl: one.originalUrl || one.url,
+      upgradedLabel: one.upgradedLabel || null,
+      pageUrl,
+      width: one.width,
+      height: one.height
+    });
+    return { ...singleRes, zippedCount: 0, fallbackCount: 1 };
+  }
+
+  const { convertFormat } = await chrome.storage.local.get({ convertFormat: "original" });
+  const zipEntries = [];
+  const usedNames = new Set();
+  const corsFallbacks = [];
+
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
+    const originalUrl = item.originalUrl || item.url;
+    const isUpgraded = Boolean(item.upgradedLabel && item.url !== originalUrl);
+    const urlsToTry = isUpgraded ? [item.url, originalUrl] : [item.url];
+
+    let fetched = null;
+    let finalUrl = item.url;
+
+    for (const candidateUrl of urlsToTry) {
+      try {
+        fetched = await fetchImageBytes(candidateUrl, convertFormat);
+        finalUrl = candidateUrl;
+        break;
+      } catch (_) {}
+    }
+
+    if (fetched) {
+      let name = buildCleanFilename(
+        finalUrl,
+        pageUrl,
+        fetched.ext,
+        fetched.width || item.width,
+        fetched.height || item.height,
+        String(idx + 1).padStart(2, "0")
+      );
+      let dedup = 1;
+      while (usedNames.has(name)) {
+        const dot = name.lastIndexOf(".");
+        name = dot > 0
+          ? `${name.slice(0, dot)}_${dedup}${name.slice(dot)}`
+          : `${name}_${dedup}`;
+        dedup++;
+      }
+      usedNames.add(name);
+      zipEntries.push({ name, data: fetched.bytes });
+    } else {
+      corsFallbacks.push(item);
+    }
+  }
+
+  let zippedCount = 0;
+  let fallbackCount = 0;
+
+  if (zipEntries.length >= 2) {
+    const zipBytes = buildZipUint8Array(zipEntries);
+    const zipDataUrl = `data:application/zip;base64,${bytesToBase64(zipBytes)}`;
+    let host = "images";
+    try {
+      host = new URL(pageUrl || items[0].url)
+        .hostname.replace(/^www\./, "")
+        .replace(/[^a-z0-9.-]/gi, "_");
+    } catch (_) {}
+    const stamp = Date.now().toString().slice(-5);
+    const zipFilename = `${host}_batch_${zipEntries.length}_images_${stamp}.zip`;
+
+    await chrome.downloads.download({
+      url: zipDataUrl,
+      filename: zipFilename,
+      saveAs: false
+    });
+    zippedCount = zipEntries.length;
+  } else if (zipEntries.length === 1) {
+    // Only 1 item was fetchable; save it directly instead of wrapping a 1-file ZIP
+    const only = zipEntries[0];
+    const ext = only.name.split(".").pop()?.toLowerCase() || "png";
+    const mime = ext === "jpg" ? "image/jpeg" : `image/${ext}`;
+    const dataUrl = `data:${mime};base64,${bytesToBase64(only.data)}`;
+    await chrome.downloads.download({
+      url: dataUrl,
+      filename: only.name,
+      saveAs: false
+    });
+    fallbackCount += 1;
+  }
+
+  // Fallback to direct chrome.downloads for any CORS-blocked images
+  for (const item of corsFallbacks) {
+    try {
+      await handleDownloadRequest({
+        url: item.url,
+        originalUrl: item.originalUrl || item.url,
+        upgradedLabel: item.upgradedLabel || null,
+        pageUrl,
+        width: item.width,
+        height: item.height
+      });
+      fallbackCount += 1;
+    } catch (_) {}
+  }
+
+  return {
+    ok: zippedCount > 0 || fallbackCount > 0,
+    zippedCount,
+    fallbackCount
   };
 }

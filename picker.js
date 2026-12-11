@@ -1,4 +1,4 @@
-// Clean Image Saver v0.2.0 — On-Demand Overlay & Shadow DOM Piercing Picker
+// Clean Image Saver v0.2.1 — On-Demand Overlay & Shadow DOM Piercing Picker
 // Runs only when explicitly triggered by the user; removes all DOM/listeners on finish.
 
 (() => {
@@ -7,28 +7,31 @@
 
   const IS_GOOGLE_IMAGES = /^https?:\/\/(www\.)?google\.[^/]+\/search/i.test(location.href);
 
-  // Create highlight box & top HUD badge
+  // Hover highlight box
   const highlight = document.createElement("div");
   Object.assign(highlight.style, {
     position: "fixed",
-    zIndex: "2147483646",
+    zIndex: "2147483645",
     pointerEvents: "none",
     border: "2px solid #6366f1",
     backgroundColor: "rgba(99, 102, 241, 0.14)",
     borderRadius: "4px",
-    transition: "border-color 120ms ease, background-color 120ms ease, left 50ms ease-out, top 50ms ease-out, width 50ms ease-out, height 50ms ease-out",
+    transition: "left 45ms ease-out, top 45ms ease-out, width 45ms ease-out, height 45ms ease-out",
     display: "none",
     boxSizing: "border-box"
   });
 
-  const badge = document.createElement("div");
-  Object.assign(badge.style, {
+  // Top HUD bar (interactive buttons when items are queued)
+  const hud = document.createElement("div");
+  Object.assign(hud.style, {
     position: "fixed",
     zIndex: "2147483647",
-    pointerEvents: "none",
     top: "12px",
     left: "50%",
     transform: "translateX(-50%)",
+    display: "flex",
+    alignItems: "center",
+    gap: "10px",
     padding: "8px 14px",
     borderRadius: "999px",
     background: "#0f172a",
@@ -36,27 +39,61 @@
     fontFamily: "system-ui, -apple-system, sans-serif",
     fontSize: "13px",
     fontWeight: "500",
-    boxShadow: "0 6px 24px rgba(0,0,0,0.35)",
+    boxShadow: "0 6px 24px rgba(0,0,0,0.4)",
     border: "1px solid rgba(129, 140, 248, 0.45)",
     whiteSpace: "nowrap",
-    maxWidth: "92vw",
-    overflow: "hidden",
-    textOverflow: "ellipsis"
+    maxWidth: "94vw",
+    pointerEvents: "auto"
   });
-  badge.textContent = "Clean Image Saver: Click to save • Shift+Click for multi-pick • Esc to cancel";
+
+  const hudText = document.createElement("span");
+  hudText.style.overflow = "hidden";
+  hudText.style.textOverflow = "ellipsis";
+  hudText.textContent = "Clean Image Saver: Click to save • Shift+Click to queue • Esc to cancel";
+
+  const saveBatchBtn = document.createElement("button");
+  Object.assign(saveBatchBtn.style, {
+    display: "none",
+    padding: "4px 10px",
+    borderRadius: "999px",
+    border: "none",
+    background: "#22c55e",
+    color: "#052e16",
+    fontWeight: "700",
+    fontSize: "12px",
+    cursor: "pointer"
+  });
+
+  const clearBtn = document.createElement("button");
+  Object.assign(clearBtn.style, {
+    display: "none",
+    padding: "4px 8px",
+    borderRadius: "999px",
+    border: "1px solid #475569",
+    background: "transparent",
+    color: "#cbd5e1",
+    fontWeight: "500",
+    fontSize: "12px",
+    cursor: "pointer"
+  });
+  clearBtn.textContent = "Clear";
+
+  hud.appendChild(hudText);
+  hud.appendChild(saveBatchBtn);
+  hud.appendChild(clearBtn);
 
   document.documentElement.appendChild(highlight);
-  document.documentElement.appendChild(badge);
+  document.documentElement.appendChild(hud);
   const prevCursor = document.documentElement.style.cursor;
   document.documentElement.style.cursor = "crosshair";
 
   let currentCandidate = null;
-  let savedCount = 0;
+  const queue = []; // [{ url, originalUrl, upgradedLabel, width, height, el, markerEl, badgeEl }]
 
-  /**
-   * Recursively pierces open Shadow DOM trees (e.g. Reddit shreddit, web components)
-   * while collecting the full z-index element stack at (x, y).
-   */
+  function isOwnUi(node) {
+    return node === highlight || node === hud || hud.contains(node) || queue.some((q) => q.markerEl === node || q.markerEl.contains(node));
+  }
+
   function getDeepElementsFromPoint(root, x, y, visitedRoots = new Set(), out = []) {
     if (!root || visitedRoots.has(root) || typeof root.elementsFromPoint !== "function") {
       return out;
@@ -71,7 +108,7 @@
     }
 
     for (const el of stack) {
-      if (el === highlight || el === badge) continue;
+      if (isOwnUi(el)) continue;
       out.push(el);
       if (el.shadowRoot && !visitedRoots.has(el.shadowRoot)) {
         getDeepElementsFromPoint(el.shadowRoot, x, y, visitedRoots, out);
@@ -80,10 +117,6 @@
     return out;
   }
 
-  /**
-   * Pure-JS CDN URL upgrader (X/Twitter, Pinterest, Shopify, WordPress, Wikia).
-   * Returns { url, label } where label is null if no upgrade rule matched.
-   */
   function upgradeImageUrl(rawUrl) {
     if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
       return { url: rawUrl, label: null };
@@ -93,7 +126,6 @@
       const u = new URL(rawUrl);
       const host = u.hostname.toLowerCase();
 
-      // 1. X / Twitter
       if (host === "pbs.twimg.com" && u.pathname.startsWith("/media/")) {
         if (u.searchParams.get("name") !== "orig") {
           u.searchParams.set("name", "orig");
@@ -102,7 +134,6 @@
         return { url: rawUrl, label: null };
       }
 
-      // 2. Pinterest
       if (host === "i.pinimg.com") {
         const nextPath = u.pathname.replace(/^\/(\d+x\d*|\d+x|originals)\//i, "/originals/");
         if (nextPath !== u.pathname) {
@@ -112,7 +143,6 @@
         return { url: rawUrl, label: null };
       }
 
-      // 3. Shopify
       if (
         host === "cdn.shopify.com" ||
         /\/cdn\/shop\/(files|products|articles)\//i.test(u.pathname)
@@ -137,7 +167,6 @@
         return { url: rawUrl, label: null };
       }
 
-      // 4. WordPress
       if (/\/wp-content\/uploads\//i.test(u.pathname) || /^i\d\.wp\.com$/i.test(host)) {
         let changed = false;
         for (const param of ["w", "h", "resize", "fit", "quality"]) {
@@ -157,7 +186,6 @@
         return { url: rawUrl, label: null };
       }
 
-      // 5. Fandom / Wikia
       if (host === "static.wikia.nocookie.net" && /\/revision\/latest\/scale-to-width-down\//i.test(u.pathname)) {
         u.pathname = u.pathname.replace(/\/revision\/latest\/.*$/i, "/revision/latest");
         return { url: u.toString(), label: "Wikia full-res" };
@@ -331,7 +359,6 @@
       const direct = inspectElement(el);
       if (direct) candidates.push(direct);
 
-      // Check immediate children inside small wrapper containers
       if (el.children && el.children.length > 0 && el.children.length <= 6) {
         for (const child of el.children) {
           if (seen.has(child)) continue;
@@ -358,16 +385,90 @@
     return candidates[0];
   }
 
-  function flashSavedHighlight() {
-    highlight.style.borderColor = "#22c55e";
-    highlight.style.backgroundColor = "rgba(34, 197, 94, 0.22)";
-    setTimeout(() => {
-      highlight.style.borderColor = "#6366f1";
-      highlight.style.backgroundColor = "rgba(99, 102, 241, 0.14)";
-    }, 260);
+  function createQueueMarker(target, number) {
+    const marker = document.createElement("div");
+    const r = target.el.getBoundingClientRect();
+    Object.assign(marker.style, {
+      position: "fixed",
+      zIndex: "2147483644",
+      pointerEvents: "none",
+      left: `${r.left}px`,
+      top: `${r.top}px`,
+      width: `${r.width}px`,
+      height: `${r.height}px`,
+      border: "2px solid #22c55e",
+      backgroundColor: "rgba(34, 197, 94, 0.14)",
+      borderRadius: "4px",
+      boxSizing: "border-box"
+    });
+
+    const pill = document.createElement("div");
+    Object.assign(pill.style, {
+      position: "absolute",
+      top: "6px",
+      left: "6px",
+      padding: "2px 7px",
+      borderRadius: "999px",
+      background: "#16a34a",
+      color: "#ffffff",
+      fontFamily: "system-ui, -apple-system, sans-serif",
+      fontSize: "12px",
+      fontWeight: "700",
+      boxShadow: "0 2px 8px rgba(0,0,0,0.35)"
+    });
+    pill.textContent = `#${number}`;
+    marker.appendChild(pill);
+    document.documentElement.appendChild(marker);
+    return { markerEl: marker, badgeEl: pill };
   }
 
-  function showToast(text, duration = 2200) {
+  function syncQueueMarkers() {
+    queue.forEach((item, index) => {
+      item.badgeEl.textContent = `#${index + 1}`;
+      if (item.el && item.el.isConnected) {
+        const r = item.el.getBoundingClientRect();
+        item.markerEl.style.left = `${r.left}px`;
+        item.markerEl.style.top = `${r.top}px`;
+        item.markerEl.style.width = `${r.width}px`;
+        item.markerEl.style.height = `${r.height}px`;
+        item.markerEl.style.display = r.width > 0 && r.height > 0 ? "block" : "none";
+      }
+    });
+  }
+
+  function toggleQueueItem(target) {
+    const existingIdx = queue.findIndex((q) => q.url === target.url);
+    if (existingIdx !== -1) {
+      const [removed] = queue.splice(existingIdx, 1);
+      removed.markerEl.remove();
+      syncQueueMarkers();
+      updateHud(currentCandidate);
+      return;
+    }
+
+    const { markerEl, badgeEl } = createQueueMarker(target, queue.length + 1);
+    queue.push({
+      url: target.url,
+      originalUrl: target.originalUrl,
+      upgradedLabel: target.upgradedLabel,
+      width: target.width,
+      height: target.height,
+      el: target.el,
+      markerEl,
+      badgeEl
+    });
+    updateHud(currentCandidate);
+  }
+
+  function clearQueue() {
+    while (queue.length > 0) {
+      const item = queue.pop();
+      item.markerEl.remove();
+    }
+    updateHud(currentCandidate);
+  }
+
+  function showToast(text, duration = 2600) {
     const existing = document.getElementById("__clean-image-saver-toast");
     if (existing) existing.remove();
 
@@ -395,31 +496,115 @@
   function cleanup() {
     window.__cleanImageSaverActive = false;
     document.removeEventListener("mousemove", onMouseMove, true);
+    document.removeEventListener("pointerdown", blockPointerEvent, true);
+    document.removeEventListener("mousedown", blockPointerEvent, true);
+    document.removeEventListener("mouseup", blockPointerEvent, true);
     document.removeEventListener("click", onClick, true);
     document.removeEventListener("keydown", onKeyDown, true);
+    window.removeEventListener("scroll", syncQueueMarkers, true);
+    window.removeEventListener("resize", syncQueueMarkers, true);
+
+    while (queue.length > 0) {
+      queue.pop().markerEl.remove();
+    }
     highlight.remove();
-    badge.remove();
+    hud.remove();
     document.documentElement.style.cursor = prevCursor;
   }
 
-  function updateBadgeText(candidate) {
-    const countPrefix = savedCount > 0 ? `[Saved: ${savedCount}] ` : "";
+  function updateHud(candidate) {
+    if (queue.length > 0) {
+      saveBatchBtn.style.display = "inline-block";
+      clearBtn.style.display = "inline-block";
+      saveBatchBtn.textContent =
+        queue.length === 1
+          ? "Save 1 Image (Enter)"
+          : `Save ${queue.length} as ZIP (Enter)`;
+    } else {
+      saveBatchBtn.style.display = "none";
+      clearBtn.style.display = "none";
+    }
+
     if (!candidate) {
-      badge.textContent = `${countPrefix}No image under cursor • Shift+Click multi-pick • Esc to finish`;
+      hudText.textContent =
+        queue.length > 0
+          ? `Queued: ${queue.length} • Shift+Click more or press Enter`
+          : "No image under cursor • Shift+Click to queue • Esc to cancel";
       return;
     }
 
     const upgradeTag = candidate.upgradedLabel ? ` • ↑ ${candidate.upgradedLabel}` : "";
-    const thumbNote = candidate.isThumbFallback
-      ? " • Open Google preview for full-res"
-      : "";
-    badge.textContent = `${countPrefix}${candidate.width}×${candidate.height}${upgradeTag}${thumbNote} • Click save / Shift+Click multi • Esc`;
+    const thumbNote = candidate.isThumbFallback ? " • Open Google preview for full-res" : "";
+    const queuedPrefix = queue.length > 0 ? `Queued: ${queue.length} • ` : "";
+    hudText.textContent = `${queuedPrefix}${candidate.width}×${candidate.height}${upgradeTag}${thumbNote}`;
+  }
+
+  function submitBatchDownload() {
+    if (queue.length === 0) return;
+
+    const payload = queue.map((q) => ({
+      url: q.url,
+      originalUrl: q.originalUrl,
+      upgradedLabel: q.upgradedLabel,
+      width: q.width,
+      height: q.height
+    }));
+
+    cleanup();
+    showToast(
+      payload.length === 1
+        ? "Saving image..."
+        : `Packaging ${payload.length} images into a ZIP...`,
+      4000
+    );
+
+    chrome.runtime.sendMessage(
+      { type: "DOWNLOAD_BATCH", items: payload },
+      (res) => {
+        if (chrome.runtime.lastError || !res?.ok) {
+          showToast("Batch download failed — site may restrict access.");
+          return;
+        }
+        if (res.zippedCount > 0 && res.fallbackCount > 0) {
+          showToast(
+            `Saved ${res.zippedCount} in ZIP + ${res.fallbackCount} direct (CORS fallback).`
+          );
+        } else if (res.zippedCount > 0) {
+          showToast(`Saved ${res.zippedCount} full-res images in 1 ZIP!`);
+        } else {
+          showToast(`Saved ${res.fallbackCount} full-res image(s)!`);
+        }
+      }
+    );
+  }
+
+  saveBatchBtn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    submitBatchDownload();
+  });
+
+  clearBtn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    clearQueue();
+  });
+
+  function blockPointerEvent(e) {
+    if (hud.contains(e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
   }
 
   function onMouseMove(e) {
+    if (hud.contains(e.target)) {
+      highlight.style.display = "none";
+      return;
+    }
     const candidate = findBestImageAtPoint(e.clientX, e.clientY);
     currentCandidate = candidate;
-    updateBadgeText(candidate);
+    updateHud(candidate);
 
     if (!candidate) {
       highlight.style.display = "none";
@@ -435,24 +620,38 @@
   }
 
   function onClick(e) {
+    if (hud.contains(e.target)) return;
+
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
 
-    const isMultiPick = e.shiftKey;
     const target = currentCandidate || findBestImageAtPoint(e.clientX, e.clientY);
 
-    if (!isMultiPick) {
-      cleanup();
-    }
-
-    if (!target) {
-      showToast("No image found at that spot.");
+    // Shift+Click: toggle item in visual queue without triggering any download yet
+    if (e.shiftKey) {
+      if (!target) {
+        showToast("No image found at that spot.");
+        return;
+      }
+      toggleQueueItem(target);
       return;
     }
 
-    if (isMultiPick) {
-      flashSavedHighlight();
+    // Normal click when a queue already exists: include clicked image (if new) and save the batch
+    if (queue.length > 0) {
+      if (target && !queue.some((q) => q.url === target.url)) {
+        toggleQueueItem(target);
+      }
+      submitBatchDownload();
+      return;
+    }
+
+    // Normal click with empty queue: instant 1-click single save
+    cleanup();
+    if (!target) {
+      showToast("No image found at that spot.");
+      return;
     }
 
     chrome.runtime.sendMessage(
@@ -469,17 +668,9 @@
           showToast("Download failed — site may restrict direct access.");
           return;
         }
-
-        savedCount += 1;
         const tag = res.upgraded && res.upgradedLabel ? ` (${res.upgradedLabel})` : "";
         const conv = res.converted ? " • converted" : "";
-
-        if (isMultiPick) {
-          updateBadgeText(currentCandidate);
-          showToast(`Saved #${savedCount}${tag}${conv} — keep Shift+Clicking or press Esc`);
-        } else {
-          showToast(`Saved full-res image${tag}${conv}!`);
-        }
+        showToast(`Saved full-res image${tag}${conv}!`);
       }
     );
   }
@@ -488,10 +679,19 @@
     if (e.key === "Escape") {
       e.preventDefault();
       cleanup();
+    } else if (e.key === "Enter" && queue.length > 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      submitBatchDownload();
     }
   }
 
   document.addEventListener("mousemove", onMouseMove, true);
+  document.addEventListener("pointerdown", blockPointerEvent, true);
+  document.addEventListener("mousedown", blockPointerEvent, true);
+  document.addEventListener("mouseup", blockPointerEvent, true);
   document.addEventListener("click", onClick, true);
   document.addEventListener("keydown", onKeyDown, true);
+  window.addEventListener("scroll", syncQueueMarkers, true);
+  window.addEventListener("resize", syncQueueMarkers, true);
 })();
