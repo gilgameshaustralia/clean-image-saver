@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "Clean Image Saver",
+  "version": "0.1.0",
+  "description": "Privacy-first full-resolution image saver. Pierces page overlays, resolves full-res Google Images, and converts WebP locally.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "contextMenus",
+    "downloads",
+    "storage"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Clean Image Saver",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "commands": {
+    "activate-picker": {
+      "suggested_key": {
+        "default": "Alt+Shift+S"
+      },
+      "description": "Activate overlay-piercing image picker on the current tab"
+    }
+  }
+}
