@@ -1,0 +1,17 @@
+# Release packages & build outputs
+dist/
+*.zip
+
+# Local store/demo scratch assets
+store-assets/
+clean-image-saver-demo-gallery.html
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Dependencies (if added later)
+node_modules/
