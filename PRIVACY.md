@@ -5,7 +5,8 @@
 Clean Image Saver is designed to work entirely locally in your browser.
 
 ## Data Collection
-We do **not** collect, store, transmit, or sell any personal data, browsing history, image URLs, or usage analytics.
+this app will not collect, store, transmit, or sell any personal data, browsing history, image URLs, or usage analytics.
+i too am sick of downloading garbage and this was half of the driving force behind this extension's creation.
 
 ## How Permissions Are Used
 - `activeTab` & `scripting`: Used solely to inspect the active webpage for image elements when you explicitly click the extension icon, use the context menu, or press the keyboard shortcut.
