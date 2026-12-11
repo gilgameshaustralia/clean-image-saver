@@ -1,4 +1,4 @@
-// Clean Image Saver — On-Demand Overlay-Piercing Picker
+// Clean Image Saver v0.2.0 — On-Demand Overlay & Shadow DOM Piercing Picker
 // Runs only when explicitly triggered by the user; removes all DOM/listeners on finish.
 
 (() => {
@@ -7,7 +7,7 @@
 
   const IS_GOOGLE_IMAGES = /^https?:\/\/(www\.)?google\.[^/]+\/search/i.test(location.href);
 
-  // Create lightweight UI highlight box & HUD badge
+  // Create highlight box & top HUD badge
   const highlight = document.createElement("div");
   Object.assign(highlight.style, {
     position: "fixed",
@@ -16,7 +16,7 @@
     border: "2px solid #6366f1",
     backgroundColor: "rgba(99, 102, 241, 0.14)",
     borderRadius: "4px",
-    transition: "all 60ms ease-out",
+    transition: "border-color 120ms ease, background-color 120ms ease, left 50ms ease-out, top 50ms ease-out, width 50ms ease-out, height 50ms ease-out",
     display: "none",
     boxSizing: "border-box"
   });
@@ -37,9 +37,13 @@
     fontSize: "13px",
     fontWeight: "500",
     boxShadow: "0 6px 24px rgba(0,0,0,0.35)",
-    border: "1px solid rgba(129, 140, 248, 0.45)"
+    border: "1px solid rgba(129, 140, 248, 0.45)",
+    whiteSpace: "nowrap",
+    maxWidth: "92vw",
+    overflow: "hidden",
+    textOverflow: "ellipsis"
   });
-  badge.textContent = "Clean Image Saver: Hover an image & click to save • Esc to cancel";
+  badge.textContent = "Clean Image Saver: Click to save • Shift+Click for multi-pick • Esc to cancel";
 
   document.documentElement.appendChild(highlight);
   document.documentElement.appendChild(badge);
@@ -47,6 +51,121 @@
   document.documentElement.style.cursor = "crosshair";
 
   let currentCandidate = null;
+  let savedCount = 0;
+
+  /**
+   * Recursively pierces open Shadow DOM trees (e.g. Reddit shreddit, web components)
+   * while collecting the full z-index element stack at (x, y).
+   */
+  function getDeepElementsFromPoint(root, x, y, visitedRoots = new Set(), out = []) {
+    if (!root || visitedRoots.has(root) || typeof root.elementsFromPoint !== "function") {
+      return out;
+    }
+    visitedRoots.add(root);
+
+    let stack = [];
+    try {
+      stack = root.elementsFromPoint(x, y);
+    } catch (_) {
+      return out;
+    }
+
+    for (const el of stack) {
+      if (el === highlight || el === badge) continue;
+      out.push(el);
+      if (el.shadowRoot && !visitedRoots.has(el.shadowRoot)) {
+        getDeepElementsFromPoint(el.shadowRoot, x, y, visitedRoots, out);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Pure-JS CDN URL upgrader (X/Twitter, Pinterest, Shopify, WordPress, Wikia).
+   * Returns { url, label } where label is null if no upgrade rule matched.
+   */
+  function upgradeImageUrl(rawUrl) {
+    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+      return { url: rawUrl, label: null };
+    }
+
+    try {
+      const u = new URL(rawUrl);
+      const host = u.hostname.toLowerCase();
+
+      // 1. X / Twitter
+      if (host === "pbs.twimg.com" && u.pathname.startsWith("/media/")) {
+        if (u.searchParams.get("name") !== "orig") {
+          u.searchParams.set("name", "orig");
+          return { url: u.toString(), label: "X/Twitter orig" };
+        }
+        return { url: rawUrl, label: null };
+      }
+
+      // 2. Pinterest
+      if (host === "i.pinimg.com") {
+        const nextPath = u.pathname.replace(/^\/(\d+x\d*|\d+x|originals)\//i, "/originals/");
+        if (nextPath !== u.pathname) {
+          u.pathname = nextPath;
+          return { url: u.toString(), label: "Pinterest orig" };
+        }
+        return { url: rawUrl, label: null };
+      }
+
+      // 3. Shopify
+      if (
+        host === "cdn.shopify.com" ||
+        /\/cdn\/shop\/(files|products|articles)\//i.test(u.pathname)
+      ) {
+        let changed = false;
+        if (u.searchParams.has("width") || u.searchParams.has("height")) {
+          u.searchParams.delete("width");
+          u.searchParams.delete("height");
+          changed = true;
+        }
+        const strippedPath = u.pathname.replace(
+          /_(\d*x\d*(_crop_[a-z]+)?|pico|icon|thumb|small|compact|medium|large|grande|master)(\.[a-z0-9]+)$/i,
+          "$3"
+        );
+        if (strippedPath !== u.pathname) {
+          u.pathname = strippedPath;
+          changed = true;
+        }
+        if (changed) {
+          return { url: u.toString(), label: "Shopify full-res" };
+        }
+        return { url: rawUrl, label: null };
+      }
+
+      // 4. WordPress
+      if (/\/wp-content\/uploads\//i.test(u.pathname) || /^i\d\.wp\.com$/i.test(host)) {
+        let changed = false;
+        for (const param of ["w", "h", "resize", "fit", "quality"]) {
+          if (u.searchParams.has(param)) {
+            u.searchParams.delete(param);
+            changed = true;
+          }
+        }
+        const strippedPath = u.pathname.replace(/-\d{2,5}x\d{2,5}(\.[a-z0-9]+)$/i, "$1");
+        if (strippedPath !== u.pathname) {
+          u.pathname = strippedPath;
+          changed = true;
+        }
+        if (changed) {
+          return { url: u.toString(), label: "WP full-res" };
+        }
+        return { url: rawUrl, label: null };
+      }
+
+      // 5. Fandom / Wikia
+      if (host === "static.wikia.nocookie.net" && /\/revision\/latest\/scale-to-width-down\//i.test(u.pathname)) {
+        u.pathname = u.pathname.replace(/\/revision\/latest\/.*$/i, "/revision/latest");
+        return { url: u.toString(), label: "Wikia full-res" };
+      }
+    } catch (_) {}
+
+    return { url: rawUrl, label: null };
+  }
 
   function parseHighestSrcset(srcset) {
     if (!srcset) return null;
@@ -91,7 +210,6 @@
   }
 
   function resolveGoogleFullRes(el) {
-    // 1. Check if the element is inside or near an anchor carrying Google's imgurl= parameter
     const anchor = el.closest("a[href]");
     if (anchor?.href) {
       try {
@@ -103,7 +221,6 @@
       } catch (_) {}
     }
 
-    // 2. If user hovered the side preview panel, scan nearby <img> nodes for the loaded full-res image
     const panel = el.closest("[role='dialog'], [data-hveid], c-wiz") || el.parentElement;
     if (panel) {
       const imgs = Array.from(panel.querySelectorAll("img"))
@@ -119,29 +236,41 @@
     return null;
   }
 
+  function buildCandidate(el, rect, rawUrl, width, height, isThumbFallback = false) {
+    if (!rawUrl || rawUrl.startsWith("data:image/gif")) return null;
+    const upgraded = upgradeImageUrl(rawUrl);
+    return {
+      el,
+      rect,
+      url: upgraded.url,
+      originalUrl: rawUrl,
+      upgradedLabel: upgraded.label,
+      width,
+      height,
+      isThumbFallback
+    };
+  }
+
   function inspectElement(el) {
     const rect = el.getBoundingClientRect();
     if (rect.width < 24 || rect.height < 24) return null;
 
-    // Direct <img>
     if (el.tagName === "IMG") {
       let url = parseHighestSrcset(el.getAttribute("srcset")) || el.currentSrc || el.src;
       if (IS_GOOGLE_IMAGES && isLowResGoogleThumb(url)) {
         const resolved = resolveGoogleFullRes(el);
         if (resolved) url = resolved;
       }
-      if (!url || url.startsWith("data:image/gif")) return null;
-      return {
+      return buildCandidate(
         el,
         rect,
         url,
-        width: el.naturalWidth || Math.round(rect.width),
-        height: el.naturalHeight || Math.round(rect.height),
-        isThumbFallback: IS_GOOGLE_IMAGES && isLowResGoogleThumb(url)
-      };
+        el.naturalWidth || Math.round(rect.width),
+        el.naturalHeight || Math.round(rect.height),
+        IS_GOOGLE_IMAGES && isLowResGoogleThumb(url)
+      );
     }
 
-    // <picture> wrapper
     if (el.tagName === "PICTURE") {
       const sources = Array.from(el.querySelectorAll("source[srcset]"));
       let bestUrl = null;
@@ -154,61 +283,56 @@
       }
       const img = el.querySelector("img");
       const url = bestUrl || img?.currentSrc || img?.src;
-      if (url) {
-        return {
-          el,
-          rect,
-          url,
-          width: img?.naturalWidth || Math.round(rect.width),
-          height: img?.naturalHeight || Math.round(rect.height),
-          isThumbFallback: false
-        };
-      }
-    }
-
-    // <video poster="...">
-    if (el.tagName === "VIDEO" && el.poster) {
-      return {
+      return buildCandidate(
         el,
         rect,
-        url: el.poster,
-        width: el.videoWidth || Math.round(rect.width),
-        height: el.videoHeight || Math.round(rect.height),
-        isThumbFallback: false
-      };
+        url,
+        img?.naturalWidth || Math.round(rect.width),
+        img?.naturalHeight || Math.round(rect.height),
+        false
+      );
     }
 
-    // CSS background-image
+    if (el.tagName === "VIDEO" && el.poster) {
+      return buildCandidate(
+        el,
+        rect,
+        el.poster,
+        el.videoWidth || Math.round(rect.width),
+        el.videoHeight || Math.round(rect.height),
+        false
+      );
+    }
+
     const bgUrl = extractCssBackgroundUrl(el);
     if (bgUrl) {
-      return {
+      return buildCandidate(
         el,
         rect,
-        url: bgUrl,
-        width: Math.round(rect.width),
-        height: Math.round(rect.height),
-        isThumbFallback: false
-      };
+        bgUrl,
+        Math.round(rect.width),
+        Math.round(rect.height),
+        false
+      );
     }
 
     return null;
   }
 
   function findBestImageAtPoint(x, y) {
-    // elementsFromPoint pierces transparent <div> shields (Instagram, e-commerce zoom layers, etc.)
-    const stack = document.elementsFromPoint(x, y);
+    const stack = getDeepElementsFromPoint(document, x, y);
     const seen = new Set();
     const candidates = [];
 
     for (const el of stack) {
-      if (el === highlight || el === badge || seen.has(el)) continue;
+      if (seen.has(el)) continue;
       seen.add(el);
 
       const direct = inspectElement(el);
       if (direct) candidates.push(direct);
 
-      // Also check immediate child <img> inside a sibling/parent overlay container
-      if (el.children.length > 0 && el.children.length <= 6) {
+      // Check immediate children inside small wrapper containers
+      if (el.children && el.children.length > 0 && el.children.length <= 6) {
         for (const child of el.children) {
           if (seen.has(child)) continue;
           const r = child.getBoundingClientRect();
@@ -223,17 +347,32 @@
 
     if (candidates.length === 0) return null;
 
-    // Prefer non-thumbnail, highest-resolution image
     candidates.sort((a, b) => {
       if (a.isThumbFallback !== b.isThumbFallback) return a.isThumbFallback ? 1 : -1;
+      if (Boolean(a.upgradedLabel) !== Boolean(b.upgradedLabel)) {
+        return a.upgradedLabel ? -1 : 1;
+      }
       return b.width * b.height - a.width * a.height;
     });
 
     return candidates[0];
   }
 
+  function flashSavedHighlight() {
+    highlight.style.borderColor = "#22c55e";
+    highlight.style.backgroundColor = "rgba(34, 197, 94, 0.22)";
+    setTimeout(() => {
+      highlight.style.borderColor = "#6366f1";
+      highlight.style.backgroundColor = "rgba(99, 102, 241, 0.14)";
+    }, 260);
+  }
+
   function showToast(text, duration = 2200) {
+    const existing = document.getElementById("__clean-image-saver-toast");
+    if (existing) existing.remove();
+
     const toast = document.createElement("div");
+    toast.id = "__clean-image-saver-toast";
     Object.assign(toast.style, {
       position: "fixed",
       zIndex: "2147483647",
@@ -263,13 +402,27 @@
     document.documentElement.style.cursor = prevCursor;
   }
 
+  function updateBadgeText(candidate) {
+    const countPrefix = savedCount > 0 ? `[Saved: ${savedCount}] ` : "";
+    if (!candidate) {
+      badge.textContent = `${countPrefix}No image under cursor • Shift+Click multi-pick • Esc to finish`;
+      return;
+    }
+
+    const upgradeTag = candidate.upgradedLabel ? ` • ↑ ${candidate.upgradedLabel}` : "";
+    const thumbNote = candidate.isThumbFallback
+      ? " • Open Google preview for full-res"
+      : "";
+    badge.textContent = `${countPrefix}${candidate.width}×${candidate.height}${upgradeTag}${thumbNote} • Click save / Shift+Click multi • Esc`;
+  }
+
   function onMouseMove(e) {
     const candidate = findBestImageAtPoint(e.clientX, e.clientY);
     currentCandidate = candidate;
+    updateBadgeText(candidate);
 
     if (!candidate) {
       highlight.style.display = "none";
-      badge.textContent = "Clean Image Saver: No image under cursor • Esc to cancel";
       return;
     }
 
@@ -279,11 +432,6 @@
     highlight.style.top = `${r.top}px`;
     highlight.style.width = `${r.width}px`;
     highlight.style.height = `${r.height}px`;
-
-    const note = candidate.isThumbFallback
-      ? " (Thumbnail — open Google preview panel for full-res)"
-      : "";
-    badge.textContent = `Click to save (${candidate.width}×${candidate.height})${note} • Esc to cancel`;
   }
 
   function onClick(e) {
@@ -291,30 +439,46 @@
     e.stopPropagation();
     e.stopImmediatePropagation();
 
+    const isMultiPick = e.shiftKey;
     const target = currentCandidate || findBestImageAtPoint(e.clientX, e.clientY);
-    cleanup();
+
+    if (!isMultiPick) {
+      cleanup();
+    }
 
     if (!target) {
       showToast("No image found at that spot.");
       return;
     }
 
+    if (isMultiPick) {
+      flashSavedHighlight();
+    }
+
     chrome.runtime.sendMessage(
       {
         type: "DOWNLOAD_IMAGE",
         url: target.url,
+        originalUrl: target.originalUrl,
+        upgradedLabel: target.upgradedLabel,
         width: target.width,
         height: target.height
       },
       (res) => {
         if (chrome.runtime.lastError || !res?.ok) {
           showToast("Download failed — site may restrict direct access.");
+          return;
+        }
+
+        savedCount += 1;
+        const tag = res.upgraded && res.upgradedLabel ? ` (${res.upgradedLabel})` : "";
+        const conv = res.converted ? " • converted" : "";
+
+        if (isMultiPick) {
+          updateBadgeText(currentCandidate);
+          showToast(`Saved #${savedCount}${tag}${conv} — keep Shift+Clicking or press Esc`);
         } else {
-          showToast(
-            res.converted
-              ? "Saved full-res image (converted locally)!"
-              : "Saved full-res image!"
-          );
+          showToast(`Saved full-res image${tag}${conv}!`);
         }
       }
     );

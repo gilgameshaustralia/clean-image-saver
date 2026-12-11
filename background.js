@@ -1,13 +1,18 @@
-// Clean Image Saver — Manifest V3 Service Worker
+// Clean Image Saver v0.2.0 — Manifest V3 Service Worker
 // Privacy-first: no telemetry, no remote servers, no <all_urls> host permissions.
 
 const CONTEXT_MENU_ID = "clean-image-saver-save";
 
+// Track upgraded downloads so we can automatically fall back to the original URL if an upgraded URL fails
+const pendingFallbacks = new Map();
+
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.contextMenus.create({
-    id: CONTEXT_MENU_ID,
-    title: "Save Full-Res Image (Clean Image Saver)",
-    contexts: ["image", "page", "link"]
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: CONTEXT_MENU_ID,
+      title: "Save Full-Res Image (Clean Image Saver)",
+      contexts: ["image", "page", "link"]
+    });
   });
 
   chrome.storage.local.get({ convertFormat: "original" }, (items) => {
@@ -17,7 +22,30 @@ chrome.runtime.onInstalled.addListener(() => {
   });
 });
 
-// Keyboard shortcut (Alt+Shift+S) triggers the on-demand overlay-piercing picker
+// Automatic fallback listener: if an upgraded CDN URL fails to download (e.g. 404), retry original URL
+chrome.downloads.onChanged.addListener((delta) => {
+  if (!pendingFallbacks.has(delta.id)) return;
+
+  if (delta.state?.current === "complete") {
+    pendingFallbacks.delete(delta.id);
+    return;
+  }
+
+  if (delta.state?.current === "interrupted") {
+    const fallback = pendingFallbacks.get(delta.id);
+    pendingFallbacks.delete(delta.id);
+
+    // Don't retry if the user manually canceled the download
+    if (delta.error?.current === "USER_CANCELED") return;
+
+    chrome.downloads.download({
+      url: fallback.originalUrl,
+      filename: fallback.filename,
+      saveAs: false
+    }).catch(() => {});
+  }
+});
+
 chrome.commands.onCommand.addListener(async (command) => {
   if (command === "activate-picker") {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -27,7 +55,6 @@ chrome.commands.onCommand.addListener(async (command) => {
   }
 });
 
-// Context menu click handler
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== CONTEXT_MENU_ID || !tab?.id) return;
 
@@ -42,17 +69,20 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     /encrypted-tbn\d*\.gstatic\.com/i.test(srcUrl) ||
     isGoogleImages;
 
-  // If Chrome couldn't see an <img> (due to an overlay like Instagram) OR we're on Google Images,
-  // inject the on-demand picker so the user gets the true full-resolution underlying source.
   if (isThumbnailOrMissing) {
     injectPicker(tab.id);
     return;
   }
 
-  await handleDownloadRequest({ url: srcUrl, pageUrl: tab.url || "" });
+  const upgraded = upgradeImageUrl(srcUrl);
+  await handleDownloadRequest({
+    url: upgraded.url,
+    originalUrl: srcUrl,
+    upgradedLabel: upgraded.label,
+    pageUrl: tab.url || ""
+  });
 });
 
-// Messages from popup.js and picker.js
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "INJECT_PICKER" && message.tabId) {
     injectPicker(message.tabId)
@@ -62,8 +92,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message?.type === "DOWNLOAD_IMAGE" && message.url) {
+    const originalUrl = message.originalUrl || message.url;
+    const upgraded = message.upgradedLabel
+      ? { url: message.url, label: message.upgradedLabel }
+      : upgradeImageUrl(originalUrl);
+
     handleDownloadRequest({
-      url: message.url,
+      url: upgraded.url,
+      originalUrl,
+      upgradedLabel: upgraded.label,
       pageUrl: sender?.tab?.url || "",
       width: message.width,
       height: message.height
@@ -81,10 +118,99 @@ async function injectPicker(tabId) {
   });
 }
 
+/**
+ * Pure-JS CDN URL upgrader (mirrors picker.js for context-menu direct saves).
+ * Returns { url, label } where label is null if unchanged.
+ */
+function upgradeImageUrl(rawUrl) {
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+    return { url: rawUrl, label: null };
+  }
+
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+
+    // 1. X / Twitter (pbs.twimg.com/media/...)
+    if (host === "pbs.twimg.com" && u.pathname.startsWith("/media/")) {
+      if (u.searchParams.get("name") !== "orig") {
+        u.searchParams.set("name", "orig");
+        return { url: u.toString(), label: "X/Twitter orig" };
+      }
+      return { url: rawUrl, label: null };
+    }
+
+    // 2. Pinterest (i.pinimg.com/236x/... -> /originals/...)
+    if (host === "i.pinimg.com") {
+      const nextPath = u.pathname.replace(/^\/(\d+x\d*|\d+x|originals)\//i, "/originals/");
+      if (nextPath !== u.pathname) {
+        u.pathname = nextPath;
+        return { url: u.toString(), label: "Pinterest original" };
+      }
+      return { url: rawUrl, label: null };
+    }
+
+    // 3. Shopify (cdn.shopify.com or /cdn/shop/files/ or /cdn/shop/products/)
+    if (
+      host === "cdn.shopify.com" ||
+      /\/cdn\/shop\/(files|products|articles)\//i.test(u.pathname)
+    ) {
+      let changed = false;
+      if (u.searchParams.has("width") || u.searchParams.has("height")) {
+        u.searchParams.delete("width");
+        u.searchParams.delete("height");
+        changed = true;
+      }
+      const strippedPath = u.pathname.replace(
+        /_(\d*x\d*(_crop_[a-z]+)?|pico|icon|thumb|small|compact|medium|large|grande|master)(\.[a-z0-9]+)$/i,
+        "$3"
+      );
+      if (strippedPath !== u.pathname) {
+        u.pathname = strippedPath;
+        changed = true;
+      }
+      if (changed) {
+        return { url: u.toString(), label: "Shopify full-res" };
+      }
+      return { url: rawUrl, label: null };
+    }
+
+    // 4. WordPress (wp-content/uploads/...-1024x768.jpg or i0.wp.com resize params)
+    if (/\/wp-content\/uploads\//i.test(u.pathname) || /^i\d\.wp\.com$/i.test(host)) {
+      let changed = false;
+      for (const param of ["w", "h", "resize", "fit", "quality"]) {
+        if (u.searchParams.has(param)) {
+          u.searchParams.delete(param);
+          changed = true;
+        }
+      }
+      const strippedPath = u.pathname.replace(/-\d{2,5}x\d{2,5}(\.[a-z0-9]+)$/i, "$1");
+      if (strippedPath !== u.pathname) {
+        u.pathname = strippedPath;
+        changed = true;
+      }
+      if (changed) {
+        return { url: u.toString(), label: "WordPress full-res" };
+      }
+      return { url: rawUrl, label: null };
+    }
+
+    // 5. Fandom / Wikia
+    if (host === "static.wikia.nocookie.net" && /\/revision\/latest\/scale-to-width-down\//i.test(u.pathname)) {
+      u.pathname = u.pathname.replace(/\/revision\/latest\/.*$/i, "/revision/latest");
+      return { url: u.toString(), label: "Wikia full-res" };
+    }
+  } catch (_) {}
+
+  return { url: rawUrl, label: null };
+}
+
 function buildCleanFilename(imageUrl, pageUrl, forcedExt, width, height) {
   let host = "image";
   try {
-    host = new URL(pageUrl || imageUrl).hostname.replace(/^www\./, "").replace(/[^a-z0-9.-]/gi, "_");
+    host = new URL(pageUrl || imageUrl)
+      .hostname.replace(/^www\./, "")
+      .replace(/[^a-z0-9.-]/gi, "_");
   } catch (_) {}
 
   let base = "saved";
@@ -104,6 +230,12 @@ function buildCleanFilename(imageUrl, pageUrl, forcedExt, width, height) {
       }
     } else {
       base = cleanSeg.slice(0, 40);
+      if (!ext) {
+        const fmt = (u.searchParams.get("format") || "").toLowerCase();
+        if (/^(png|jpe?g|webp|avif|gif)$/.test(fmt)) {
+          ext = fmt === "jpeg" ? "jpg" : fmt;
+        }
+      }
     }
   } catch (_) {}
 
@@ -116,7 +248,6 @@ function buildCleanFilename(imageUrl, pageUrl, forcedExt, width, height) {
 async function convertIfNeeded(url, convertFormat) {
   if (convertFormat === "original") return null;
 
-  // Only attempt local conversion for webp/avif or unknown extensions
   const targetMime = convertFormat === "png" ? "image/png" : "image/jpeg";
   const targetExt = convertFormat === "png" ? "png" : "jpg";
 
@@ -124,7 +255,6 @@ async function convertIfNeeded(url, convertFormat) {
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const blob = await response.blob();
 
-  // Skip conversion if already in desired format
   if (blob.type === targetMime) return null;
 
   const bitmap = await createImageBitmap(blob);
@@ -140,7 +270,6 @@ async function convertIfNeeded(url, convertFormat) {
     quality: 0.94
   });
 
-  // Convert blob to data URL (MV3 service workers don't support URL.createObjectURL)
   const buffer = await convertedBlob.arrayBuffer();
   const bytes = new Uint8Array(buffer);
   let binary = "";
@@ -152,31 +281,42 @@ async function convertIfNeeded(url, convertFormat) {
   return { dataUrl, ext: targetExt, width: bitmap.width, height: bitmap.height };
 }
 
-async function handleDownloadRequest({ url, pageUrl, width, height }) {
+async function handleDownloadRequest({ url, originalUrl, upgradedLabel, pageUrl, width, height }) {
   const { convertFormat } = await chrome.storage.local.get({ convertFormat: "original" });
+  const isUpgraded = Boolean(upgradedLabel && originalUrl && url !== originalUrl);
 
-  // Try local conversion if requested; gracefully fall back to direct chrome.downloads
-  // if the image host blocks cross-origin fetch (CORS).
+  // If local conversion is enabled, try upgraded URL first, then original URL if upgraded fails
   if (convertFormat !== "original" && url.startsWith("http")) {
-    try {
-      const converted = await convertIfNeeded(url, convertFormat);
-      if (converted) {
-        const filename = buildCleanFilename(
-          url,
-          pageUrl,
-          converted.ext,
-          converted.width || width,
-          converted.height || height
-        );
-        const downloadId = await chrome.downloads.download({
-          url: converted.dataUrl,
-          filename,
-          saveAs: false
-        });
-        return { ok: true, downloadId, converted: true };
+    const urlsToTry = isUpgraded ? [url, originalUrl] : [url];
+    for (let i = 0; i < urlsToTry.length; i++) {
+      const candidateUrl = urlsToTry[i];
+      try {
+        const converted = await convertIfNeeded(candidateUrl, convertFormat);
+        if (converted) {
+          const filename = buildCleanFilename(
+            candidateUrl,
+            pageUrl,
+            converted.ext,
+            converted.width || width,
+            converted.height || height
+          );
+          const downloadId = await chrome.downloads.download({
+            url: converted.dataUrl,
+            filename,
+            saveAs: false
+          });
+          return {
+            ok: true,
+            downloadId,
+            converted: true,
+            upgraded: i === 0 && isUpgraded,
+            upgradedLabel: i === 0 ? upgradedLabel : null
+          };
+        }
+        break;
+      } catch (_) {
+        // Try next candidate or fall through to direct chrome.downloads
       }
-    } catch (_) {
-      // Fallback to direct download below
     }
   }
 
@@ -186,5 +326,21 @@ async function handleDownloadRequest({ url, pageUrl, width, height }) {
     filename,
     saveAs: false
   });
-  return { ok: true, downloadId, converted: false };
+
+  // Register automatic fallback in case the upgraded CDN URL 404s
+  if (isUpgraded) {
+    const fallbackFilename = buildCleanFilename(originalUrl, pageUrl, "", width, height);
+    pendingFallbacks.set(downloadId, {
+      originalUrl,
+      filename: fallbackFilename
+    });
+  }
+
+  return {
+    ok: true,
+    downloadId,
+    converted: false,
+    upgraded: isUpgraded,
+    upgradedLabel
+  };
 }
