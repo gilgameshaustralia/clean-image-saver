@@ -1,8 +1,15 @@
-// Clean Image Saver v0.2.2 — Manifest V3 Service Worker
+// Clean Image Saver v0.3.0 — Manifest V3 Service Worker
 // Privacy-first: no telemetry, no remote servers, zero broad host permissions by default.
 
 const CONTEXT_MENU_ID = "clean-image-saver-save";
 const pendingFallbacks = new Map();
+
+const DEFAULT_SETTINGS = {
+  convertFormat: "original",
+  useSubfolder: false,
+  askWhereToSave: false,
+  includeDimensions: true
+};
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
@@ -13,10 +20,8 @@ chrome.runtime.onInstalled.addListener(() => {
     });
   });
 
-  chrome.storage.local.get({ convertFormat: "original" }, (items) => {
-    if (!items.convertFormat) {
-      chrome.storage.local.set({ convertFormat: "original" });
-    }
+  chrome.storage.local.get(DEFAULT_SETTINGS, (items) => {
+    chrome.storage.local.set({ ...DEFAULT_SETTINGS, ...items });
   });
 });
 
@@ -37,7 +42,7 @@ chrome.downloads.onChanged.addListener((delta) => {
     chrome.downloads.download({
       url: fallback.originalUrl,
       filename: fallback.filename,
-      saveAs: false
+      saveAs: fallback.saveAs
     }).catch(() => {});
   }
 });
@@ -87,6 +92,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message?.type === "OPEN_TAB" && message.url) {
+    chrome.tabs.create({ url: message.url, active: false })
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message?.type === "FETCH_PNG_FOR_CLIPBOARD" && message.url) {
+    handleFetchPngForClipboard({
+      url: message.url,
+      originalUrl: message.originalUrl || message.url,
+      upgradedLabel: message.upgradedLabel || null
+    })
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
   if (message?.type === "DOWNLOAD_IMAGE" && message.url) {
     const originalUrl = message.originalUrl || message.url;
     const upgraded = message.upgradedLabel
@@ -122,6 +145,10 @@ async function injectPicker(tabId) {
     target: { tabId },
     files: ["picker.js"]
   });
+}
+
+async function getSettings() {
+  return await chrome.storage.local.get(DEFAULT_SETTINGS);
 }
 
 function upgradeImageUrl(rawUrl) {
@@ -213,7 +240,7 @@ function mimeToExt(mime) {
   return "";
 }
 
-function buildCleanFilename(imageUrl, pageUrl, forcedExt, width, height, indexSuffix = "") {
+function buildCleanFilename(imageUrl, pageUrl, forcedExt, width, height, settings, indexSuffix = "") {
   let host = "image";
   try {
     host = new URL(pageUrl || imageUrl)
@@ -248,9 +275,10 @@ function buildCleanFilename(imageUrl, pageUrl, forcedExt, width, height, indexSu
   } catch (_) {}
 
   if (!ext) ext = "png";
-  const dims = width && height ? `_${width}x${height}` : "";
+  const dims = settings?.includeDimensions && width && height ? `_${width}x${height}` : "";
   const stamp = indexSuffix || Date.now().toString().slice(-5);
-  return `${host}_${base}${dims}_${stamp}.${ext}`;
+  const name = `${host}_${base}${dims}_${stamp}.${ext}`;
+  return settings?.useSubfolder ? `CleanImageSaver/${name}` : name;
 }
 
 function bytesToBase64(bytes) {
@@ -422,29 +450,54 @@ async function fetchImageBytes(url, convertFormat) {
   };
 }
 
+async function handleFetchPngForClipboard({ url, originalUrl, upgradedLabel }) {
+  const hasCorsFree = await chrome.permissions.contains({ origins: ["<all_urls>"] });
+  const isUpgraded = Boolean(upgradedLabel && originalUrl && url !== originalUrl);
+  const urlsToTry = isUpgraded ? [url, originalUrl] : [url];
+
+  for (let i = 0; i < urlsToTry.length; i++) {
+    try {
+      const fetched = await fetchImageBytes(urlsToTry[i], "png");
+      return {
+        ok: true,
+        pngBase64: bytesToBase64(fetched.bytes),
+        upgraded: i === 0 && isUpgraded,
+        upgradedLabel: i === 0 ? upgradedLabel : null
+      };
+    } catch (_) {}
+  }
+
+  return {
+    ok: false,
+    corsBlocked: !hasCorsFree,
+    error: "Host blocked clipboard fetch"
+  };
+}
+
 async function handleDownloadRequest({ url, originalUrl, upgradedLabel, pageUrl, width, height }) {
-  const { convertFormat } = await chrome.storage.local.get({ convertFormat: "original" });
+  const settings = await getSettings();
   const isUpgraded = Boolean(upgradedLabel && originalUrl && url !== originalUrl);
 
-  if (convertFormat !== "original" && url.startsWith("http")) {
+  if (settings.convertFormat !== "original" && url.startsWith("http")) {
     const urlsToTry = isUpgraded ? [url, originalUrl] : [url];
     for (let i = 0; i < urlsToTry.length; i++) {
       const candidateUrl = urlsToTry[i];
       try {
-        const fetched = await fetchImageBytes(candidateUrl, convertFormat);
+        const fetched = await fetchImageBytes(candidateUrl, settings.convertFormat);
         if (fetched.converted) {
           const filename = buildCleanFilename(
             candidateUrl,
             pageUrl,
             fetched.ext,
             fetched.width || width,
-            fetched.height || height
+            fetched.height || height,
+            settings
           );
           const dataUrl = `data:${fetched.mime};base64,${bytesToBase64(fetched.bytes)}`;
           const downloadId = await chrome.downloads.download({
             url: dataUrl,
             filename,
-            saveAs: false
+            saveAs: settings.askWhereToSave
           });
           return {
             ok: true,
@@ -459,18 +512,19 @@ async function handleDownloadRequest({ url, originalUrl, upgradedLabel, pageUrl,
     }
   }
 
-  const filename = buildCleanFilename(url, pageUrl, "", width, height);
+  const filename = buildCleanFilename(url, pageUrl, "", width, height, settings);
   const downloadId = await chrome.downloads.download({
     url,
     filename,
-    saveAs: false
+    saveAs: settings.askWhereToSave
   });
 
   if (isUpgraded) {
-    const fallbackFilename = buildCleanFilename(originalUrl, pageUrl, "", width, height);
+    const fallbackFilename = buildCleanFilename(originalUrl, pageUrl, "", width, height, settings);
     pendingFallbacks.set(downloadId, {
       originalUrl,
-      filename: fallbackFilename
+      filename: fallbackFilename,
+      saveAs: settings.askWhereToSave
     });
   }
 
@@ -484,6 +538,7 @@ async function handleDownloadRequest({ url, originalUrl, upgradedLabel, pageUrl,
 }
 
 async function handleBatchDownload({ items, pageUrl }) {
+  const settings = await getSettings();
   const hasCorsFree = await chrome.permissions.contains({ origins: ["<all_urls>"] });
 
   if (items.length === 1) {
@@ -499,10 +554,11 @@ async function handleBatchDownload({ items, pageUrl }) {
     return { ...singleRes, zippedCount: 0, fallbackCount: 1, hasCorsFree };
   }
 
-  const { convertFormat } = await chrome.storage.local.get({ convertFormat: "original" });
   const zipEntries = [];
   const usedNames = new Set();
   const corsFallbacks = [];
+  // Inside the ZIP, keep flat filenames without CleanImageSaver/ subfolder prefix
+  const innerSettings = { ...settings, useSubfolder: false };
 
   for (let idx = 0; idx < items.length; idx++) {
     const item = items[idx];
@@ -515,7 +571,7 @@ async function handleBatchDownload({ items, pageUrl }) {
 
     for (const candidateUrl of urlsToTry) {
       try {
-        fetched = await fetchImageBytes(candidateUrl, convertFormat);
+        fetched = await fetchImageBytes(candidateUrl, settings.convertFormat);
         finalUrl = candidateUrl;
         break;
       } catch (_) {}
@@ -528,6 +584,7 @@ async function handleBatchDownload({ items, pageUrl }) {
         fetched.ext,
         fetched.width || item.width,
         fetched.height || item.height,
+        innerSettings,
         String(idx + 1).padStart(2, "0")
       );
       let dedup = 1;
@@ -558,12 +615,13 @@ async function handleBatchDownload({ items, pageUrl }) {
         .replace(/[^a-z0-9.-]/gi, "_");
     } catch (_) {}
     const stamp = Date.now().toString().slice(-5);
-    const zipFilename = `${host}_batch_${zipEntries.length}_images_${stamp}.zip`;
+    const zipBase = `${host}_batch_${zipEntries.length}_images_${stamp}.zip`;
+    const zipFilename = settings.useSubfolder ? `CleanImageSaver/${zipBase}` : zipBase;
 
     await chrome.downloads.download({
       url: zipDataUrl,
       filename: zipFilename,
-      saveAs: false
+      saveAs: settings.askWhereToSave
     });
     zippedCount = zipEntries.length;
   } else if (zipEntries.length === 1) {
@@ -571,10 +629,11 @@ async function handleBatchDownload({ items, pageUrl }) {
     const ext = only.name.split(".").pop()?.toLowerCase() || "png";
     const mime = ext === "jpg" ? "image/jpeg" : `image/${ext}`;
     const dataUrl = `data:${mime};base64,${bytesToBase64(only.data)}`;
+    const outName = settings.useSubfolder ? `CleanImageSaver/${only.name}` : only.name;
     await chrome.downloads.download({
       url: dataUrl,
-      filename: only.name,
-      saveAs: false
+      filename: outName,
+      saveAs: settings.askWhereToSave
     });
     fallbackCount += 1;
   }

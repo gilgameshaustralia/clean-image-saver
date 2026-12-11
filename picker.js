@@ -1,5 +1,5 @@
-// Clean Image Saver v0.2.2 — On-Demand Overlay & Shadow DOM Piercing Picker
-// Runs only when explicitly triggered by the user; removes all DOM/listeners on finish.
+// Clean Image Saver v0.3.0 — On-Demand Overlay & Shadow DOM Piercing Picker
+// Click: Save • Alt+Click: Copy PNG • Shift+Click: Queue ZIP • Ctrl/Cmd+Click: Open Tab • Esc: Cancel
 
 (() => {
   if (window.__cleanImageSaverActive) return;
@@ -21,7 +21,26 @@
     boxSizing: "border-box"
   });
 
-  // Top HUD bar (interactive buttons when items are queued)
+  // Cursor-following compact HUD pill
+  const cursorHud = document.createElement("div");
+  Object.assign(cursorHud.style, {
+    position: "fixed",
+    zIndex: "2147483647",
+    pointerEvents: "none",
+    display: "none",
+    padding: "6px 10px",
+    borderRadius: "8px",
+    background: "rgba(15, 23, 42, 0.94)",
+    color: "#f8fafc",
+    fontFamily: "system-ui, -apple-system, sans-serif",
+    fontSize: "12px",
+    lineHeight: "1.35",
+    boxShadow: "0 8px 24px rgba(0,0,0,0.4)",
+    border: "1px solid rgba(129, 140, 248, 0.45)",
+    whiteSpace: "nowrap"
+  });
+
+  // Top action bar (visible on launch as a tiny hint, and expands with Save/Clear buttons when items are queued)
   const hud = document.createElement("div");
   Object.assign(hud.style, {
     position: "fixed",
@@ -32,12 +51,12 @@
     display: "flex",
     alignItems: "center",
     gap: "10px",
-    padding: "8px 14px",
+    padding: "7px 14px",
     borderRadius: "999px",
-    background: "#0f172a",
+    background: "rgba(15, 23, 42, 0.94)",
     color: "#f8fafc",
     fontFamily: "system-ui, -apple-system, sans-serif",
-    fontSize: "13px",
+    fontSize: "12.5px",
     fontWeight: "500",
     boxShadow: "0 6px 24px rgba(0,0,0,0.4)",
     border: "1px solid rgba(129, 140, 248, 0.45)",
@@ -47,9 +66,7 @@
   });
 
   const hudText = document.createElement("span");
-  hudText.style.overflow = "hidden";
-  hudText.style.textOverflow = "ellipsis";
-  hudText.textContent = "Clean Image Saver: Click to save • Shift+Click to queue • Esc to cancel";
+  hudText.textContent = "Click: Save • Alt+Click: Copy PNG • Shift+Click: Queue ZIP • Esc: Cancel";
 
   const saveBatchBtn = document.createElement("button");
   Object.assign(saveBatchBtn.style, {
@@ -83,15 +100,45 @@
   hud.appendChild(clearBtn);
 
   document.documentElement.appendChild(highlight);
+  document.documentElement.appendChild(cursorHud);
   document.documentElement.appendChild(hud);
   const prevCursor = document.documentElement.style.cursor;
   document.documentElement.style.cursor = "crosshair";
 
   let currentCandidate = null;
-  const queue = []; // [{ url, originalUrl, upgradedLabel, width, height, el, markerEl, badgeEl }]
+  const queue = [];
 
   function isOwnUi(node) {
-    return node === highlight || node === hud || hud.contains(node) || queue.some((q) => q.markerEl === node || q.markerEl.contains(node));
+    return (
+      node === highlight ||
+      node === cursorHud ||
+      node === hud ||
+      hud.contains(node) ||
+      queue.some((q) => q.markerEl === node || q.markerEl.contains(node))
+    );
+  }
+
+  function detectFormatLabel(url) {
+    if (!url) return "";
+    if (url.startsWith("data:image/")) {
+      const m = url.match(/^data:image\/([a-z0-9+]+)/i);
+      return m ? m[1].toUpperCase().replace("JPEG", "JPG") : "IMG";
+    }
+    try {
+      const u = new URL(url);
+      const fmtParam = (u.searchParams.get("format") || "").toUpperCase();
+      if (/^(PNG|JPE?G|WEBP|AVIF|GIF)$/.test(fmtParam)) {
+        return fmtParam === "JPEG" ? "JPG" : fmtParam;
+      }
+      const m = u.pathname.match(/\.([a-z0-9]{2,5})$/i);
+      if (m) {
+        const ext = m[1].toUpperCase();
+        if (/^(PNG|JPE?G|WEBP|AVIF|GIF|SVG)$/.test(ext)) {
+          return ext === "JPEG" ? "JPG" : ext;
+        }
+      }
+    } catch (_) {}
+    return "";
   }
 
   function getDeepElementsFromPoint(root, x, y, visitedRoots = new Set(), out = []) {
@@ -273,6 +320,7 @@
       url: upgraded.url,
       originalUrl: rawUrl,
       upgradedLabel: upgraded.label,
+      formatLabel: detectFormatLabel(upgraded.url),
       width,
       height,
       isThumbFallback
@@ -442,7 +490,7 @@
       const [removed] = queue.splice(existingIdx, 1);
       removed.markerEl.remove();
       syncQueueMarkers();
-      updateHud(currentCandidate);
+      updateTopHud();
       return;
     }
 
@@ -457,15 +505,56 @@
       markerEl,
       badgeEl
     });
-    updateHud(currentCandidate);
+    updateTopHud();
   }
 
   function clearQueue() {
     while (queue.length > 0) {
-      const item = queue.pop();
-      item.markerEl.remove();
+      queue.pop().markerEl.remove();
     }
-    updateHud(currentCandidate);
+    updateTopHud();
+  }
+
+  function updateTopHud() {
+    if (queue.length > 0) {
+      hudText.textContent = `Queued: ${queue.length} image${queue.length === 1 ? "" : "s"}`;
+      saveBatchBtn.style.display = "inline-block";
+      clearBtn.style.display = "inline-block";
+      saveBatchBtn.textContent =
+        queue.length === 1
+          ? "Save 1 Image (Enter)"
+          : `Save ${queue.length} as ZIP (Enter)`;
+    } else {
+      hudText.textContent = "Click: Save • Alt+Click: Copy PNG • Shift+Click: Queue ZIP • Ctrl+Click: Open • Esc";
+      saveBatchBtn.style.display = "none";
+      clearBtn.style.display = "none";
+    }
+  }
+
+  function positionCursorHud(x, y, candidate) {
+    if (!candidate) {
+      cursorHud.style.display = "none";
+      return;
+    }
+
+    const fmt = candidate.formatLabel ? ` • ${candidate.formatLabel}` : "";
+    const up = candidate.upgradedLabel ? ` • ↑ ${candidate.upgradedLabel}` : "";
+    const thumb = candidate.isThumbFallback ? " • Thumbnail (open Google preview)" : "";
+    cursorHud.textContent = `${candidate.width}×${candidate.height}${fmt}${up}${thumb}`;
+    cursorHud.style.display = "block";
+
+    const pad = 14;
+    const rect = cursorHud.getBoundingClientRect();
+    let left = x + pad;
+    let top = y + pad;
+    if (left + rect.width > window.innerWidth - 8) {
+      left = Math.max(8, x - rect.width - pad);
+    }
+    if (top + rect.height > window.innerHeight - 8) {
+      top = Math.max(8, y - rect.height - pad);
+    }
+    cursorHud.style.left = `${left}px`;
+    cursorHud.style.top = `${top}px`;
   }
 
   function showToast(text, duration = 2600) {
@@ -508,35 +597,54 @@
       queue.pop().markerEl.remove();
     }
     highlight.remove();
+    cursorHud.remove();
     hud.remove();
     document.documentElement.style.cursor = prevCursor;
   }
 
-  function updateHud(candidate) {
-    if (queue.length > 0) {
-      saveBatchBtn.style.display = "inline-block";
-      clearBtn.style.display = "inline-block";
-      saveBatchBtn.textContent =
-        queue.length === 1
-          ? "Save 1 Image (Enter)"
-          : `Save ${queue.length} as ZIP (Enter)`;
-    } else {
-      saveBatchBtn.style.display = "none";
-      clearBtn.style.display = "none";
+  function base64ToBlob(base64, mime) {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
     }
+    return new Blob([bytes], { type: mime });
+  }
 
-    if (!candidate) {
-      hudText.textContent =
-        queue.length > 0
-          ? `Queued: ${queue.length} • Shift+Click more or press Enter`
-          : "No image under cursor • Shift+Click to queue • Esc to cancel";
-      return;
+  async function copyImageAsPng(target) {
+    // Pass a Promise<Blob> directly into ClipboardItem so Chrome preserves the user gesture
+    let meta = { upgraded: false, upgradedLabel: null, corsBlocked: false };
+    const pngBlobPromise = new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage(
+        {
+          type: "FETCH_PNG_FOR_CLIPBOARD",
+          url: target.url,
+          originalUrl: target.originalUrl,
+          upgradedLabel: target.upgradedLabel
+        },
+        (res) => {
+          if (chrome.runtime.lastError || !res?.ok || !res.pngBase64) {
+            meta.corsBlocked = Boolean(res?.corsBlocked);
+            reject(new Error(res?.error || "Clipboard fetch failed"));
+            return;
+          }
+          meta.upgraded = Boolean(res.upgraded);
+          meta.upgradedLabel = res.upgradedLabel || null;
+          resolve(base64ToBlob(res.pngBase64, "image/png"));
+        }
+      );
+    });
+
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlobPromise })]);
+      const tag = meta.upgraded && meta.upgradedLabel ? ` (${meta.upgradedLabel})` : "";
+      showToast(`Copied full-res PNG to clipboard${tag}!`);
+    } catch (_) {
+      const tip = meta.corsBlocked
+        ? " — enable CORS-free mode in popup to copy from strict hosts"
+        : "";
+      showToast(`Couldn't copy image to clipboard${tip}`, 3400);
     }
-
-    const upgradeTag = candidate.upgradedLabel ? ` • ↑ ${candidate.upgradedLabel}` : "";
-    const thumbNote = candidate.isThumbFallback ? " • Open Google preview for full-res" : "";
-    const queuedPrefix = queue.length > 0 ? `Queued: ${queue.length} • ` : "";
-    hudText.textContent = `${queuedPrefix}${candidate.width}×${candidate.height}${upgradeTag}${thumbNote}`;
   }
 
   function submitBatchDownload() {
@@ -604,11 +712,12 @@
   function onMouseMove(e) {
     if (hud.contains(e.target)) {
       highlight.style.display = "none";
+      cursorHud.style.display = "none";
       return;
     }
     const candidate = findBestImageAtPoint(e.clientX, e.clientY);
     currentCandidate = candidate;
-    updateHud(candidate);
+    positionCursorHud(e.clientX, e.clientY, candidate);
 
     if (!candidate) {
       highlight.style.display = "none";
@@ -632,7 +741,31 @@
 
     const target = currentCandidate || findBestImageAtPoint(e.clientX, e.clientY);
 
-    // Shift+Click: toggle item in visual queue without triggering any download yet
+    // Alt+Click: Copy full-res PNG directly to clipboard
+    if (e.altKey) {
+      cleanup();
+      if (!target) {
+        showToast("No image found at that spot.");
+        return;
+      }
+      copyImageAsPng(target);
+      return;
+    }
+
+    // Ctrl+Click / Cmd+Click: Open full-res URL in a background tab
+    if (e.ctrlKey || e.metaKey) {
+      cleanup();
+      if (!target) {
+        showToast("No image found at that spot.");
+        return;
+      }
+      chrome.runtime.sendMessage({ type: "OPEN_TAB", url: target.url }, () => {
+        showToast("Opened full-res image in a new tab.");
+      });
+      return;
+    }
+
+    // Shift+Click: Toggle item in visual batch queue
     if (e.shiftKey) {
       if (!target) {
         showToast("No image found at that spot.");
