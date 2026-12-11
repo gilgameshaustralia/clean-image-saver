@@ -15,3 +15,6 @@ A lightweight, privacy-first Chrome extension that pierces page overlays and Sha
 - **Zero broad host permissions by default** — runs strictly on demand via `activeTab`.
 - **Opt-in only** — `<all_urls>` is declared under `optional_host_permissions` and only requested if you enable the CORS-free toggle in the popup.
 - **100% local processing** — no analytics, no telemetry, no remote servers.
+
+- <img width="440" height="280" alt="promo_tile_440x280" src="https://github.com/user-attachments/assets/14b7fbcd-1d9d-4c41-9b1d-d99564d51e0d" />
+
