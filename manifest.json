@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Clean Image Saver",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Privacy-first full-resolution image saver. Pierces overlays & Shadow DOM, upgrades CDN URLs, queues multi-pick batches as a single ZIP, and converts WebP locally.",
   "permissions": [
     "activeTab",
@@ -9,6 +9,9 @@
     "contextMenus",
     "downloads",
     "storage"
+  ],
+  "optional_host_permissions": [
+    "<all_urls>"
   ],
   "background": {
     "service_worker": "background.js"

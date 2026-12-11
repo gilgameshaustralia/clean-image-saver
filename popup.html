@@ -10,7 +10,7 @@
   <main class="container">
     <header class="header">
       <h1>Clean Image Saver</h1>
-      <span class="pill">v0.2.1 • Local</span>
+      <span class="pill">v0.2.2 • Local</span>
     </header>
 
     <button id="pickBtn" class="primary-btn">Pick Image on Page</button>
@@ -28,8 +28,21 @@
       </select>
     </section>
 
+    <section class="toggle-card">
+      <div class="toggle-row">
+        <label for="corsToggle" class="toggle-title">CORS-free ZIP &amp; Conversion</label>
+        <label class="switch">
+          <input type="checkbox" id="corsToggle" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <p id="corsStatus" class="toggle-desc">
+        Off (minimal permissions). Opt in to fetch strict hosts locally for 100%-in-ZIP batches &amp; format conversion.
+      </p>
+    </section>
+
     <footer class="footer">
-      No tracking • No background site access
+      No tracking • 100% local processing
     </footer>
   </main>
   <script src="popup.js"></script>

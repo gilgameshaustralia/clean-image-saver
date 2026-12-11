@@ -1,5 +1,5 @@
-// Clean Image Saver v0.2.1 — Manifest V3 Service Worker
-// Privacy-first: no telemetry, no remote servers, no <all_urls> host permissions.
+// Clean Image Saver v0.2.2 — Manifest V3 Service Worker
+// Privacy-first: no telemetry, no remote servers, zero broad host permissions by default.
 
 const CONTEXT_MENU_ID = "clean-image-saver-save";
 const pendingFallbacks = new Map();
@@ -20,7 +20,6 @@ chrome.runtime.onInstalled.addListener(() => {
   });
 });
 
-// Automatic fallback listener: if an upgraded CDN URL fails to download (e.g. 404), retry original URL
 chrome.downloads.onChanged.addListener((delta) => {
   if (!pendingFallbacks.has(delta.id)) return;
 
@@ -125,9 +124,6 @@ async function injectPicker(tabId) {
   });
 }
 
-/**
- * Pure-JS CDN URL upgrader (X/Twitter, Pinterest, Shopify, WordPress, Wikia).
- */
 function upgradeImageUrl(rawUrl) {
   if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
     return { url: rawUrl, label: null };
@@ -266,10 +262,6 @@ function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
-/**
- * Standard CRC-32 table (IEEE 802.3) + zero-dependency PKZIP STORE builder.
- * Images (PNG/JPG/WebP/AVIF) are already compressed, so STORE mode is fast and lossless.
- */
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let i = 0; i < 256; i++) {
@@ -312,13 +304,12 @@ function buildZipUint8Array(files) {
     const crc = crc32(data);
     const size = data.length;
 
-    // Local File Header (30 bytes + filename)
     const localHeader = new Uint8Array(30 + nameBytes.length);
     const lv = new DataView(localHeader.buffer);
     lv.setUint32(0, 0x04034b50, true);
-    lv.setUint16(4, 20, true);      // version needed
-    lv.setUint16(6, 0x0800, true);  // UTF-8 filename flag
-    lv.setUint16(8, 0, true);       // method: STORE
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true);
+    lv.setUint16(8, 0, true);
     lv.setUint16(10, dosTime, true);
     lv.setUint16(12, dosDate, true);
     lv.setUint32(14, crc, true);
@@ -330,14 +321,13 @@ function buildZipUint8Array(files) {
 
     localParts.push(localHeader, data);
 
-    // Central Directory Header (46 bytes + filename)
     const centralHeader = new Uint8Array(46 + nameBytes.length);
     const cv = new DataView(centralHeader.buffer);
     cv.setUint32(0, 0x02014b50, true);
-    cv.setUint16(4, 20, true);      // version made by
-    cv.setUint16(6, 20, true);      // version needed
-    cv.setUint16(8, 0x0800, true);  // UTF-8 filename flag
-    cv.setUint16(10, 0, true);      // method: STORE
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
     cv.setUint16(12, dosTime, true);
     cv.setUint16(14, dosDate, true);
     cv.setUint32(16, crc, true);
@@ -359,7 +349,6 @@ function buildZipUint8Array(files) {
   let centralSize = 0;
   for (const part of centralParts) centralSize += part.length;
 
-  // End of Central Directory Record (22 bytes)
   const eocd = new Uint8Array(22);
   const ev = new DataView(eocd.buffer);
   ev.setUint32(0, 0x06054b50, true);
@@ -387,7 +376,10 @@ function buildZipUint8Array(files) {
 }
 
 async function fetchImageBytes(url, convertFormat) {
-  const response = await fetch(url);
+  let response = await fetch(url);
+  if (!response.ok && (response.status === 401 || response.status === 403)) {
+    response = await fetch(url, { credentials: "include" });
+  }
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const blob = await response.blob();
 
@@ -492,6 +484,8 @@ async function handleDownloadRequest({ url, originalUrl, upgradedLabel, pageUrl,
 }
 
 async function handleBatchDownload({ items, pageUrl }) {
+  const hasCorsFree = await chrome.permissions.contains({ origins: ["<all_urls>"] });
+
   if (items.length === 1) {
     const one = items[0];
     const singleRes = await handleDownloadRequest({
@@ -502,7 +496,7 @@ async function handleBatchDownload({ items, pageUrl }) {
       width: one.width,
       height: one.height
     });
-    return { ...singleRes, zippedCount: 0, fallbackCount: 1 };
+    return { ...singleRes, zippedCount: 0, fallbackCount: 1, hasCorsFree };
   }
 
   const { convertFormat } = await chrome.storage.local.get({ convertFormat: "original" });
@@ -573,7 +567,6 @@ async function handleBatchDownload({ items, pageUrl }) {
     });
     zippedCount = zipEntries.length;
   } else if (zipEntries.length === 1) {
-    // Only 1 item was fetchable; save it directly instead of wrapping a 1-file ZIP
     const only = zipEntries[0];
     const ext = only.name.split(".").pop()?.toLowerCase() || "png";
     const mime = ext === "jpg" ? "image/jpeg" : `image/${ext}`;
@@ -586,7 +579,6 @@ async function handleBatchDownload({ items, pageUrl }) {
     fallbackCount += 1;
   }
 
-  // Fallback to direct chrome.downloads for any CORS-blocked images
   for (const item of corsFallbacks) {
     try {
       await handleDownloadRequest({
@@ -604,6 +596,7 @@ async function handleBatchDownload({ items, pageUrl }) {
   return {
     ok: zippedCount > 0 || fallbackCount > 0,
     zippedCount,
-    fallbackCount
+    fallbackCount,
+    hasCorsFree
   };
 }

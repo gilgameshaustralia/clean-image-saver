@@ -1,4 +1,4 @@
-// Clean Image Saver v0.2.1 — On-Demand Overlay & Shadow DOM Piercing Picker
+// Clean Image Saver v0.2.2 — On-Demand Overlay & Shadow DOM Piercing Picker
 // Runs only when explicitly triggered by the user; removes all DOM/listeners on finish.
 
 (() => {
@@ -566,8 +566,12 @@
           return;
         }
         if (res.zippedCount > 0 && res.fallbackCount > 0) {
+          const tip = res.hasCorsFree
+            ? ""
+            : " — tip: enable CORS-free mode in popup for 100% ZIP";
           showToast(
-            `Saved ${res.zippedCount} in ZIP + ${res.fallbackCount} direct (CORS fallback).`
+            `Saved ${res.zippedCount} in ZIP + ${res.fallbackCount} direct${tip}`,
+            3600
           );
         } else if (res.zippedCount > 0) {
           showToast(`Saved ${res.zippedCount} full-res images in 1 ZIP!`);
