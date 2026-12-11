@@ -1,6 +1,6 @@
 # Privacy Policy — Clean Image Saver
 
-**Effective Date:** [Insert Date]
+**Effective Date:** 12/11/2026
 
 Clean Image Saver is designed to work entirely locally in your browser.
 
@@ -15,4 +15,4 @@ i too am sick of downloading garbage and this was half of the driving force behi
 - `storage`: Stores your local format preference (Original, PNG, or JPG) on your device.
 
 ## Contact
-[Insert Your Contact Email or GitHub Issues URL]
+https://github.com/gilgameshaustralia/clean-image-saver/issues
