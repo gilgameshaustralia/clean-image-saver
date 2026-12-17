@@ -39,6 +39,17 @@ chrome.permissions.contains(OPTIONAL_ORIGIN, (granted) => {
   renderCorsState(Boolean(granted));
 });
 
+if (chrome.commands && typeof chrome.commands.getAll === "function") {
+  chrome.commands.getAll((commands) => {
+    const pickerCmd = commands.find((cmd) => cmd.name === "activate-picker");
+    if (pickerCmd?.shortcut) {
+      shortcutsLink.textContent = `Shortcut: ${pickerCmd.shortcut}`;
+    } else {
+      shortcutsLink.textContent = "Set shortcut";
+    }
+  });
+}
+
 formatSelect.addEventListener("change", () => {
   chrome.storage.local.set({ convertFormat: formatSelect.value });
 });

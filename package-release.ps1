@@ -1,7 +1,8 @@
-# Clean Image Saver — Chrome Web Store Release Packager
+﻿# Clean Image Saver — Chrome Web Store Release Packager
 # Packages only runtime extension files (excludes .git, README, PRIVACY, LICENSE, dist, etc.)
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 
 $Root = $PSScriptRoot
 $ManifestPath = Join-Path $Root "manifest.json"
@@ -30,6 +31,10 @@ New-Item -ItemType Directory -Path $TempStage | Out-Null
 $IncludeItems = @(
     "manifest.json",
     "background.js",
+    "url-upgrader.js",
+    "blob-store.js",
+    "offscreen.html",
+    "offscreen.js",
     "picker.js",
     "popup.html",
     "popup.css",
@@ -43,7 +48,8 @@ try {
         if (Test-Path $src) {
             Copy-Item -Path $src -Destination $TempStage -Recurse -Force
         } else {
-            Write-Warning "Missing expected runtime item: $item"
+            Write-Error "Missing expected runtime item: $item"
+            exit 1
         }
     }
 

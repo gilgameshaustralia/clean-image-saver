@@ -1,8 +1,15 @@
 // Clean Image Saver v0.3.0 — Manifest V3 Service Worker
 // Privacy-first: no telemetry, no remote servers, zero broad host permissions by default.
 
+importScripts("url-upgrader.js", "blob-store.js");
+
+const upgradeImageUrl = globalThis.__cleanImageSaverUpgradeUrl;
+const blobStore = globalThis.__cleanImageSaverBlobStore;
+
 const CONTEXT_MENU_ID = "clean-image-saver-save";
-const pendingFallbacks = new Map();
+const FALLBACK_KEY_PREFIX = "fallback_";
+const BLOB_KEY_PREFIX = "blob_";
+let creatingOffscreen = null;
 
 const DEFAULT_SETTINGS = {
   convertFormat: "original",
@@ -23,22 +30,86 @@ chrome.runtime.onInstalled.addListener(() => {
   chrome.storage.local.get(DEFAULT_SETTINGS, (items) => {
     chrome.storage.local.set({ ...DEFAULT_SETTINGS, ...items });
   });
+
+  blobStore.clearBlobs().catch(() => {});
 });
 
-chrome.downloads.onChanged.addListener((delta) => {
-  if (!pendingFallbacks.has(delta.id)) return;
+chrome.runtime.onStartup.addListener(() => {
+  blobStore.clearBlobs().catch(() => {});
+});
 
-  if (delta.state?.current === "complete") {
-    pendingFallbacks.delete(delta.id);
+async function hasOffscreenDocument() {
+  const offscreenUrl = chrome.runtime.getURL("offscreen.html");
+  if (typeof chrome.runtime.getContexts === "function") {
+    const contexts = await chrome.runtime.getContexts({
+      contextTypes: ["OFFSCREEN_DOCUMENT"],
+      documentUrls: [offscreenUrl]
+    });
+    return contexts.length > 0;
+  }
+  return false;
+}
+
+async function ensureOffscreenDocument() {
+  if (await hasOffscreenDocument()) return;
+
+  if (creatingOffscreen) {
+    await creatingOffscreen;
     return;
   }
 
-  if (delta.state?.current === "interrupted") {
-    const fallback = pendingFallbacks.get(delta.id);
-    pendingFallbacks.delete(delta.id);
+  creatingOffscreen = chrome.offscreen.createDocument({
+    url: "offscreen.html",
+    reasons: [chrome.offscreen.Reason.BLOBS],
+    justification: "Create local Blob URLs for downloading ZIP archives and converted images."
+  });
 
-    if (delta.error?.current === "USER_CANCELED") return;
+  try {
+    await creatingOffscreen;
+  } finally {
+    creatingOffscreen = null;
+  }
+}
 
+async function revokeBlobDownload(downloadId) {
+  const blobKey = `${BLOB_KEY_PREFIX}${downloadId}`;
+  const stored = await chrome.storage.session.get(blobKey);
+  const blobUrl = stored[blobKey];
+  if (!blobUrl) return;
+
+  await chrome.storage.session.remove(blobKey);
+
+  try {
+    await chrome.runtime.sendMessage({
+      target: "offscreen",
+      type: "REVOKE_BLOB_URL",
+      blobUrl
+    });
+  } catch (_) {}
+
+  try {
+    const allSession = await chrome.storage.session.get(null);
+    const hasRemainingBlobs = Object.keys(allSession).some((k) => k.startsWith(BLOB_KEY_PREFIX));
+    if (!hasRemainingBlobs && (await hasOffscreenDocument())) {
+      await chrome.offscreen.closeDocument();
+    }
+  } catch (_) {}
+}
+
+chrome.downloads.onChanged.addListener(async (delta) => {
+  const state = delta.state?.current;
+  if (state !== "complete" && state !== "interrupted") return;
+
+  await revokeBlobDownload(delta.id);
+
+  const fallbackKey = `${FALLBACK_KEY_PREFIX}${delta.id}`;
+  const stored = await chrome.storage.session.get(fallbackKey);
+  const fallback = stored[fallbackKey];
+  if (!fallback) return;
+
+  await chrome.storage.session.remove(fallbackKey);
+
+  if (state === "interrupted" && delta.error?.current !== "USER_CANCELED") {
     chrome.downloads.download({
       url: fallback.originalUrl,
       filename: fallback.filename,
@@ -85,6 +156,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.target === "offscreen") return;
+
   if (message?.type === "INJECT_PICKER" && message.tabId) {
     injectPicker(message.tabId)
       .then(() => sendResponse({ ok: true }))
@@ -143,7 +216,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 async function injectPicker(tabId) {
   await chrome.scripting.executeScript({
     target: { tabId },
-    files: ["picker.js"]
+    files: ["url-upgrader.js", "picker.js"]
   });
 }
 
@@ -151,82 +224,36 @@ async function getSettings() {
   return await chrome.storage.local.get(DEFAULT_SETTINGS);
 }
 
-function upgradeImageUrl(rawUrl) {
-  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
-    return { url: rawUrl, label: null };
+function detectMimeFromBytes(bytes) {
+  if (!bytes || bytes.length < 12) return "";
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return "image/png";
   }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+    return "image/gif";
+  }
+  if (
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  if (
+    bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70 &&
+    bytes[8] === 0x61 && bytes[9] === 0x76 && bytes[10] === 0x69 &&
+    (bytes[11] === 0x66 || bytes[11] === 0x73)
+  ) {
+    return "image/avif";
+  }
+  return "";
+}
 
-  try {
-    const u = new URL(rawUrl);
-    const host = u.hostname.toLowerCase();
-
-    if (host === "pbs.twimg.com" && u.pathname.startsWith("/media/")) {
-      if (u.searchParams.get("name") !== "orig") {
-        u.searchParams.set("name", "orig");
-        return { url: u.toString(), label: "X/Twitter orig" };
-      }
-      return { url: rawUrl, label: null };
-    }
-
-    if (host === "i.pinimg.com") {
-      const nextPath = u.pathname.replace(/^\/(\d+x\d*|\d+x|originals)\//i, "/originals/");
-      if (nextPath !== u.pathname) {
-        u.pathname = nextPath;
-        return { url: u.toString(), label: "Pinterest original" };
-      }
-      return { url: rawUrl, label: null };
-    }
-
-    if (
-      host === "cdn.shopify.com" ||
-      /\/cdn\/shop\/(files|products|articles)\//i.test(u.pathname)
-    ) {
-      let changed = false;
-      if (u.searchParams.has("width") || u.searchParams.has("height")) {
-        u.searchParams.delete("width");
-        u.searchParams.delete("height");
-        changed = true;
-      }
-      const strippedPath = u.pathname.replace(
-        /_(\d*x\d*(_crop_[a-z]+)?|pico|icon|thumb|small|compact|medium|large|grande|master)(\.[a-z0-9]+)$/i,
-        "$3"
-      );
-      if (strippedPath !== u.pathname) {
-        u.pathname = strippedPath;
-        changed = true;
-      }
-      if (changed) {
-        return { url: u.toString(), label: "Shopify full-res" };
-      }
-      return { url: rawUrl, label: null };
-    }
-
-    if (/\/wp-content\/uploads\//i.test(u.pathname) || /^i\d\.wp\.com$/i.test(host)) {
-      let changed = false;
-      for (const param of ["w", "h", "resize", "fit", "quality"]) {
-        if (u.searchParams.has(param)) {
-          u.searchParams.delete(param);
-          changed = true;
-        }
-      }
-      const strippedPath = u.pathname.replace(/-\d{2,5}x\d{2,5}(\.[a-z0-9]+)$/i, "$1");
-      if (strippedPath !== u.pathname) {
-        u.pathname = strippedPath;
-        changed = true;
-      }
-      if (changed) {
-        return { url: u.toString(), label: "WordPress full-res" };
-      }
-      return { url: rawUrl, label: null };
-    }
-
-    if (host === "static.wikia.nocookie.net" && /\/revision\/latest\/scale-to-width-down\//i.test(u.pathname)) {
-      u.pathname = u.pathname.replace(/\/revision\/latest\/.*$/i, "/revision/latest");
-      return { url: u.toString(), label: "Wikia full-res" };
-    }
-  } catch (_) {}
-
-  return { url: rawUrl, label: null };
+function isConvertibleModernFormat(mime) {
+  const m = (mime || "").toLowerCase();
+  return m === "image/webp" || m === "image/avif";
 }
 
 function mimeToExt(mime) {
@@ -250,29 +277,37 @@ function buildCleanFilename(imageUrl, pageUrl, forcedExt, width, height, setting
 
   let base = "saved";
   let ext = forcedExt || "";
-  try {
-    const u = new URL(imageUrl);
-    const lastSeg = u.pathname.split("/").filter(Boolean).pop() || "image";
-    const cleanSeg = decodeURIComponent(lastSeg).replace(/[^a-z0-9._-]/gi, "_");
-    const dotIdx = cleanSeg.lastIndexOf(".");
-    if (dotIdx > 0 && dotIdx < cleanSeg.length - 1) {
-      base = cleanSeg.slice(0, dotIdx).slice(0, 40);
-      if (!ext) {
-        const rawExt = cleanSeg.slice(dotIdx + 1).toLowerCase();
-        if (/^(png|jpe?g|webp|avif|gif|svg)$/.test(rawExt)) {
-          ext = rawExt === "jpeg" ? "jpg" : rawExt;
-        }
-      }
-    } else {
-      base = cleanSeg.slice(0, 40);
-      if (!ext) {
-        const fmt = (u.searchParams.get("format") || "").toLowerCase();
-        if (/^(png|jpe?g|webp|avif|gif)$/.test(fmt)) {
-          ext = fmt === "jpeg" ? "jpg" : fmt;
-        }
-      }
+  if (typeof imageUrl === "string" && imageUrl.startsWith("data:")) {
+    base = "image";
+    if (!ext) {
+      const m = imageUrl.match(/^data:([^;,]+)/i);
+      if (m) ext = mimeToExt(m[1]);
     }
-  } catch (_) {}
+  } else {
+    try {
+      const u = new URL(imageUrl);
+      const lastSeg = u.pathname.split("/").filter(Boolean).pop() || "image";
+      const cleanSeg = decodeURIComponent(lastSeg).replace(/[^a-z0-9._-]/gi, "_");
+      const dotIdx = cleanSeg.lastIndexOf(".");
+      if (dotIdx > 0 && dotIdx < cleanSeg.length - 1) {
+        base = cleanSeg.slice(0, dotIdx).slice(0, 40);
+        if (!ext) {
+          const rawExt = cleanSeg.slice(dotIdx + 1).toLowerCase();
+          if (/^(png|jpe?g|webp|avif|gif|svg)$/.test(rawExt)) {
+            ext = rawExt === "jpeg" ? "jpg" : rawExt;
+          }
+        }
+      } else {
+        base = cleanSeg.slice(0, 40);
+        if (!ext) {
+          const fmt = (u.searchParams.get("format") || "").toLowerCase();
+          if (/^(png|jpe?g|webp|avif|gif)$/.test(fmt)) {
+            ext = fmt === "jpeg" ? "jpg" : fmt;
+          }
+        }
+      }
+    } catch (_) {}
+  }
 
   if (!ext) ext = "png";
   const dims = settings?.includeDimensions && width && height ? `_${width}x${height}` : "";
@@ -403,47 +438,113 @@ function buildZipUint8Array(files) {
   return out;
 }
 
-async function fetchImageBytes(url, convertFormat) {
+async function downloadBytesAsFile({ bytes, mime, filename, saveAs }) {
+  if (chrome.offscreen && typeof chrome.offscreen.createDocument === "function") {
+    const key = `blob-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    let blobUrl = null;
+    try {
+      await blobStore.putBlob(key, new Blob([bytes], { type: mime }));
+      await ensureOffscreenDocument();
+      const res = await chrome.runtime.sendMessage({
+        target: "offscreen",
+        type: "CREATE_BLOB_URL",
+        key
+      });
+      if (!res?.ok || !res.blobUrl) {
+        throw new Error(res?.error || "Offscreen Blob URL creation failed");
+      }
+      blobUrl = res.blobUrl;
+      const downloadId = await chrome.downloads.download({
+        url: blobUrl,
+        filename,
+        saveAs
+      });
+      await chrome.storage.session.set({ [`${BLOB_KEY_PREFIX}${downloadId}`]: blobUrl });
+
+      // Guard against tiny local Blob downloads finishing before storage.session.set resolves
+      try {
+        const [item] = await chrome.downloads.search({ id: downloadId });
+        if (item && (item.state === "complete" || item.state === "interrupted")) {
+          await revokeBlobDownload(downloadId);
+        }
+      } catch (_) {}
+
+      return downloadId;
+    } catch (_) {
+      await blobStore.deleteBlob(key).catch(() => {});
+      if (blobUrl) {
+        chrome.runtime.sendMessage({
+          target: "offscreen",
+          type: "REVOKE_BLOB_URL",
+          blobUrl
+        }).catch(() => {});
+      }
+    }
+  }
+
+  const dataUrl = `data:${mime};base64,${bytesToBase64(bytes)}`;
+  return await chrome.downloads.download({
+    url: dataUrl,
+    filename,
+    saveAs
+  });
+}
+
+async function fetchImageBytes(url, convertFormat, { forceConvert = false } = {}) {
   let response = await fetch(url);
   if (!response.ok && (response.status === 401 || response.status === 403)) {
     response = await fetch(url, { credentials: "include" });
   }
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const blob = await response.blob();
+  const rawBytes = new Uint8Array(await blob.arrayBuffer());
+  const rawMime = blob.type && blob.type !== "application/octet-stream" ? blob.type.toLowerCase() : "";
+  const detectedMime = detectMimeFromBytes(rawBytes) || rawMime;
 
   if (convertFormat !== "original") {
     const targetMime = convertFormat === "png" ? "image/png" : "image/jpeg";
     const targetExt = convertFormat === "png" ? "png" : "jpg";
-    if (blob.type !== targetMime) {
-      const bitmap = await createImageBitmap(blob);
-      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-      const ctx = canvas.getContext("2d");
-      if (targetMime === "image/jpeg") {
-        ctx.fillStyle = "#ffffff";
-        ctx.fillRect(0, 0, bitmap.width, bitmap.height);
+    const shouldConvert = forceConvert
+      ? detectedMime !== targetMime
+      : isConvertibleModernFormat(detectedMime);
+
+    if (shouldConvert) {
+      const sourceBlob =
+        detectedMime && blob.type !== detectedMime
+          ? new Blob([rawBytes], { type: detectedMime })
+          : blob;
+      const bitmap = await createImageBitmap(sourceBlob);
+      try {
+        const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+        const ctx = canvas.getContext("2d");
+        if (targetMime === "image/jpeg") {
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, bitmap.width, bitmap.height);
+        }
+        ctx.drawImage(bitmap, 0, 0);
+        const convertedBlob = await canvas.convertToBlob({
+          type: targetMime,
+          quality: 0.94
+        });
+        const bytes = new Uint8Array(await convertedBlob.arrayBuffer());
+        return {
+          bytes,
+          mime: targetMime,
+          ext: targetExt,
+          width: bitmap.width,
+          height: bitmap.height,
+          converted: true
+        };
+      } finally {
+        bitmap.close();
       }
-      ctx.drawImage(bitmap, 0, 0);
-      const convertedBlob = await canvas.convertToBlob({
-        type: targetMime,
-        quality: 0.94
-      });
-      const bytes = new Uint8Array(await convertedBlob.arrayBuffer());
-      return {
-        bytes,
-        mime: targetMime,
-        ext: targetExt,
-        width: bitmap.width,
-        height: bitmap.height,
-        converted: true
-      };
     }
   }
 
-  const bytes = new Uint8Array(await blob.arrayBuffer());
   return {
-    bytes,
-    mime: blob.type || "application/octet-stream",
-    ext: mimeToExt(blob.type),
+    bytes: rawBytes,
+    mime: detectedMime || "application/octet-stream",
+    ext: mimeToExt(detectedMime),
     width: null,
     height: null,
     converted: false
@@ -457,7 +558,7 @@ async function handleFetchPngForClipboard({ url, originalUrl, upgradedLabel }) {
 
   for (let i = 0; i < urlsToTry.length; i++) {
     try {
-      const fetched = await fetchImageBytes(urlsToTry[i], "png");
+      const fetched = await fetchImageBytes(urlsToTry[i], "png", { forceConvert: true });
       return {
         ok: true,
         pngBase64: bytesToBase64(fetched.bytes),
@@ -477,6 +578,9 @@ async function handleFetchPngForClipboard({ url, originalUrl, upgradedLabel }) {
 async function handleDownloadRequest({ url, originalUrl, upgradedLabel, pageUrl, width, height }) {
   const settings = await getSettings();
   const isUpgraded = Boolean(upgradedLabel && originalUrl && url !== originalUrl);
+  let directUrl = url;
+  let directIsUpgraded = isUpgraded;
+  let directUpgradedLabel = upgradedLabel;
 
   if (settings.convertFormat !== "original" && url.startsWith("http")) {
     const urlsToTry = isUpgraded ? [url, originalUrl] : [url];
@@ -493,9 +597,9 @@ async function handleDownloadRequest({ url, originalUrl, upgradedLabel, pageUrl,
             fetched.height || height,
             settings
           );
-          const dataUrl = `data:${fetched.mime};base64,${bytesToBase64(fetched.bytes)}`;
-          const downloadId = await chrome.downloads.download({
-            url: dataUrl,
+          const downloadId = await downloadBytesAsFile({
+            bytes: fetched.bytes,
+            mime: fetched.mime,
             filename,
             saveAs: settings.askWhereToSave
           });
@@ -507,24 +611,30 @@ async function handleDownloadRequest({ url, originalUrl, upgradedLabel, pageUrl,
             upgradedLabel: i === 0 ? upgradedLabel : null
           };
         }
+        // Fetch succeeded and no conversion is needed (e.g. already PNG/JPG/GIF)
+        directUrl = candidateUrl;
+        directIsUpgraded = i === 0 && isUpgraded;
+        directUpgradedLabel = i === 0 ? upgradedLabel : null;
         break;
       } catch (_) {}
     }
   }
 
-  const filename = buildCleanFilename(url, pageUrl, "", width, height, settings);
+  const filename = buildCleanFilename(directUrl, pageUrl, "", width, height, settings);
   const downloadId = await chrome.downloads.download({
-    url,
+    url: directUrl,
     filename,
     saveAs: settings.askWhereToSave
   });
 
-  if (isUpgraded) {
+  if (directIsUpgraded) {
     const fallbackFilename = buildCleanFilename(originalUrl, pageUrl, "", width, height, settings);
-    pendingFallbacks.set(downloadId, {
-      originalUrl,
-      filename: fallbackFilename,
-      saveAs: settings.askWhereToSave
+    await chrome.storage.session.set({
+      [`${FALLBACK_KEY_PREFIX}${downloadId}`]: {
+        originalUrl,
+        filename: fallbackFilename,
+        saveAs: settings.askWhereToSave
+      }
     });
   }
 
@@ -532,8 +642,8 @@ async function handleDownloadRequest({ url, originalUrl, upgradedLabel, pageUrl,
     ok: true,
     downloadId,
     converted: false,
-    upgraded: isUpgraded,
-    upgradedLabel
+    upgraded: directIsUpgraded,
+    upgradedLabel: directUpgradedLabel
   };
 }
 
@@ -596,7 +706,7 @@ async function handleBatchDownload({ items, pageUrl }) {
         dedup++;
       }
       usedNames.add(name);
-      zipEntries.push({ name, data: fetched.bytes });
+      zipEntries.push({ name, data: fetched.bytes, mime: fetched.mime });
     } else {
       corsFallbacks.push(item);
     }
@@ -607,7 +717,6 @@ async function handleBatchDownload({ items, pageUrl }) {
 
   if (zipEntries.length >= 2) {
     const zipBytes = buildZipUint8Array(zipEntries);
-    const zipDataUrl = `data:application/zip;base64,${bytesToBase64(zipBytes)}`;
     let host = "images";
     try {
       host = new URL(pageUrl || items[0].url)
@@ -618,8 +727,9 @@ async function handleBatchDownload({ items, pageUrl }) {
     const zipBase = `${host}_batch_${zipEntries.length}_images_${stamp}.zip`;
     const zipFilename = settings.useSubfolder ? `CleanImageSaver/${zipBase}` : zipBase;
 
-    await chrome.downloads.download({
-      url: zipDataUrl,
+    await downloadBytesAsFile({
+      bytes: zipBytes,
+      mime: "application/zip",
       filename: zipFilename,
       saveAs: settings.askWhereToSave
     });
@@ -627,11 +737,12 @@ async function handleBatchDownload({ items, pageUrl }) {
   } else if (zipEntries.length === 1) {
     const only = zipEntries[0];
     const ext = only.name.split(".").pop()?.toLowerCase() || "png";
-    const mime = ext === "jpg" ? "image/jpeg" : `image/${ext}`;
-    const dataUrl = `data:${mime};base64,${bytesToBase64(only.data)}`;
+    const fallbackMime = ext === "jpg" ? "image/jpeg" : ext === "svg" ? "image/svg+xml" : `image/${ext}`;
+    const mime = only.mime && only.mime !== "application/octet-stream" ? only.mime : fallbackMime;
     const outName = settings.useSubfolder ? `CleanImageSaver/${only.name}` : only.name;
-    await chrome.downloads.download({
-      url: dataUrl,
+    await downloadBytesAsFile({
+      bytes: only.data,
+      mime,
       filename: outName,
       saveAs: settings.askWhereToSave
     });

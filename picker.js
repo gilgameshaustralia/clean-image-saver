@@ -65,8 +65,11 @@
     pointerEvents: "auto"
   });
 
+  const DEFAULT_HUD_TEXT =
+    "Click: Save • Alt+Click: Copy PNG • Shift+Click: Queue ZIP • Ctrl+Click: Open • Esc";
+
   const hudText = document.createElement("span");
-  hudText.textContent = "Click: Save • Alt+Click: Copy PNG • Shift+Click: Queue ZIP • Esc: Cancel";
+  hudText.textContent = DEFAULT_HUD_TEXT;
 
   const saveBatchBtn = document.createElement("button");
   Object.assign(saveBatchBtn.style, {
@@ -164,83 +167,10 @@
     return out;
   }
 
-  function upgradeImageUrl(rawUrl) {
-    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
-      return { url: rawUrl, label: null };
-    }
-
-    try {
-      const u = new URL(rawUrl);
-      const host = u.hostname.toLowerCase();
-
-      if (host === "pbs.twimg.com" && u.pathname.startsWith("/media/")) {
-        if (u.searchParams.get("name") !== "orig") {
-          u.searchParams.set("name", "orig");
-          return { url: u.toString(), label: "X/Twitter orig" };
-        }
-        return { url: rawUrl, label: null };
-      }
-
-      if (host === "i.pinimg.com") {
-        const nextPath = u.pathname.replace(/^\/(\d+x\d*|\d+x|originals)\//i, "/originals/");
-        if (nextPath !== u.pathname) {
-          u.pathname = nextPath;
-          return { url: u.toString(), label: "Pinterest orig" };
-        }
-        return { url: rawUrl, label: null };
-      }
-
-      if (
-        host === "cdn.shopify.com" ||
-        /\/cdn\/shop\/(files|products|articles)\//i.test(u.pathname)
-      ) {
-        let changed = false;
-        if (u.searchParams.has("width") || u.searchParams.has("height")) {
-          u.searchParams.delete("width");
-          u.searchParams.delete("height");
-          changed = true;
-        }
-        const strippedPath = u.pathname.replace(
-          /_(\d*x\d*(_crop_[a-z]+)?|pico|icon|thumb|small|compact|medium|large|grande|master)(\.[a-z0-9]+)$/i,
-          "$3"
-        );
-        if (strippedPath !== u.pathname) {
-          u.pathname = strippedPath;
-          changed = true;
-        }
-        if (changed) {
-          return { url: u.toString(), label: "Shopify full-res" };
-        }
-        return { url: rawUrl, label: null };
-      }
-
-      if (/\/wp-content\/uploads\//i.test(u.pathname) || /^i\d\.wp\.com$/i.test(host)) {
-        let changed = false;
-        for (const param of ["w", "h", "resize", "fit", "quality"]) {
-          if (u.searchParams.has(param)) {
-            u.searchParams.delete(param);
-            changed = true;
-          }
-        }
-        const strippedPath = u.pathname.replace(/-\d{2,5}x\d{2,5}(\.[a-z0-9]+)$/i, "$1");
-        if (strippedPath !== u.pathname) {
-          u.pathname = strippedPath;
-          changed = true;
-        }
-        if (changed) {
-          return { url: u.toString(), label: "WP full-res" };
-        }
-        return { url: rawUrl, label: null };
-      }
-
-      if (host === "static.wikia.nocookie.net" && /\/revision\/latest\/scale-to-width-down\//i.test(u.pathname)) {
-        u.pathname = u.pathname.replace(/\/revision\/latest\/.*$/i, "/revision/latest");
-        return { url: u.toString(), label: "Wikia full-res" };
-      }
-    } catch (_) {}
-
-    return { url: rawUrl, label: null };
-  }
+  const upgradeImageUrl =
+    typeof globalThis.__cleanImageSaverUpgradeUrl === "function"
+      ? globalThis.__cleanImageSaverUpgradeUrl
+      : (rawUrl) => ({ url: rawUrl, label: null });
 
   function parseHighestSrcset(srcset) {
     if (!srcset) return null;
@@ -311,8 +241,12 @@
     return null;
   }
 
+  function isTinySpacerGif(url) {
+    return url.startsWith("data:image/gif") && url.length < 140;
+  }
+
   function buildCandidate(el, rect, rawUrl, width, height, isThumbFallback = false) {
-    if (!rawUrl || rawUrl.startsWith("data:image/gif")) return null;
+    if (!rawUrl || isTinySpacerGif(rawUrl)) return null;
     const upgraded = upgradeImageUrl(rawUrl);
     return {
       el,
@@ -525,7 +459,7 @@
           ? "Save 1 Image (Enter)"
           : `Save ${queue.length} as ZIP (Enter)`;
     } else {
-      hudText.textContent = "Click: Save • Alt+Click: Copy PNG • Shift+Click: Queue ZIP • Ctrl+Click: Open • Esc";
+      hudText.textContent = DEFAULT_HUD_TEXT;
       saveBatchBtn.style.display = "none";
       clearBtn.style.display = "none";
     }
